@@ -1,0 +1,286 @@
+#include "fixture_server.hpp"
+
+#include <mcp/core/async.hpp>
+#include <mcp/protocol/elicitation.hpp>
+#include <mcp/protocol/sampling.hpp>
+#include <mcp/server/http_run_options.hpp>
+
+#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/this_coro.hpp>
+#include <boost/asio/use_awaitable.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <stdexcept>
+#include <vector>
+
+extern char** environ;  // NOLINT(readability-redundant-declaration)
+
+namespace junction::test {
+
+namespace {
+
+nlohmann::json text_result(const std::string& text) {
+    nlohmann::json content = nlohmann::json::array();
+    content.push_back({{"type", "text"}, {"text", text}});
+    return {{"content", std::move(content)}};
+}
+
+mcp::Tool make_tool(const std::string& name, nlohmann::json properties,
+                    nlohmann::json required = nullptr) {
+    nlohmann::json tool = {
+        {"name", name},
+        {"description", "fixture tool " + name},
+        {"inputSchema", {{"type", "object"}, {"properties", std::move(properties)}}}};
+    if (!required.is_null()) {
+        tool["inputSchema"]["required"] = std::move(required);
+    }
+    return tool.get<mcp::Tool>();
+}
+
+std::string environment_names() {
+    std::vector<std::string> names;
+    for (char** entry = environ; entry != nullptr && *entry != nullptr; ++entry) {
+        const std::string text(*entry);
+        names.push_back(text.substr(0, text.find('=')));
+    }
+    std::sort(names.begin(), names.end());
+    std::string joined;
+    for (const auto& name : names) {
+        joined += name + "\n";
+    }
+    return joined;
+}
+
+}  // namespace
+
+void add_fixture_features(mcp::Server& server, std::shared_ptr<FixtureState> state,
+                          const FixtureOptions& options) {
+    server.add_raw_tool(
+        make_tool("echo", {{"text", {{"type", "string"}}}}),
+        [state](mcp::Context&, const nlohmann::json& args) -> mcp::Task<nlohmann::json> {
+            state->echoes.fetch_add(1);
+            co_return text_result(args.value("text", std::string()));
+        });
+    server.add_raw_tool(make_tool("blob", {{"bytes", {{"type", "integer"}}}}),
+                        [](mcp::Context&, const nlohmann::json& args) -> mcp::Task<nlohmann::json> {
+                            const auto bytes = args.value("bytes", std::size_t{0});
+                            co_return text_result(std::string(bytes, 'x'));
+                        });
+    server.add_raw_tool(
+        make_tool("slow", {{"ms", {{"type", "integer"}}}}),
+        [state](mcp::Context&, const nlohmann::json& args) -> mcp::Task<nlohmann::json> {
+            const auto ms = args.value("ms", std::int64_t{100});
+            state->slow_started.fetch_add(1);
+            auto executor = co_await boost::asio::this_coro::executor;
+            boost::asio::steady_timer timer(executor);
+            timer.expires_after(std::chrono::milliseconds(ms));
+            co_await timer.async_wait(boost::asio::use_awaitable);
+            co_return text_result("done");
+        });
+    const std::string count_file = options.count_file;
+    server.add_raw_tool(
+        make_tool("count", nlohmann::json::object()),
+        [state, count_file](mcp::Context&, const nlohmann::json&) -> mcp::Task<nlohmann::json> {
+            const auto value = state->counted.fetch_add(1) + 1;
+            if (!count_file.empty()) {
+                std::ofstream out(count_file, std::ios::app);
+                out << value << "\n";
+            }
+            co_return text_result(std::to_string(value));
+        });
+    server.add_raw_tool(make_tool("env", nlohmann::json::object()),
+                        [](mcp::Context&, const nlohmann::json&) -> mcp::Task<nlohmann::json> {
+                            co_return text_result(environment_names());
+                        });
+    server.add_raw_tool(make_tool("crash", nlohmann::json::object()),
+                        [](mcp::Context&, const nlohmann::json&) -> mcp::Task<nlohmann::json> {
+                            std::_Exit(3);
+                            co_return text_result("unreachable");
+                        });
+    server.add_raw_tool(
+        make_tool("ask", {{"kind", {{"type", "string"}}}}),
+        [](mcp::Context& ctx, const nlohmann::json& args) -> mcp::Task<nlohmann::json> {
+            const bool elicit = args.value("kind", std::string()) == "elicit";
+            const bool sample = args.value("kind", std::string()) == "sample";
+            if (elicit) {
+                nlohmann::json request = {
+                    {"mode", "form"},
+                    {"message", "Your name?"},
+                    {"requestedSchema",
+                     {{"type", "object"}, {"properties", {{"name", {{"type", "string"}}}}}}}};
+                // Held on the heap: a struct holding a std::string stays out of the coroutine frame.
+                auto params =
+                    std::make_shared<mcp::ElicitRequestParams>(request.get<mcp::ElicitRequestParams>());
+                co_await ctx.elicit(*params);
+            } else if (sample) {
+                nlohmann::json request = {
+                    {"messages", {{{"role", "user"}, {"content", {{"type", "text"}, {"text", "hi"}}}}}},
+                    {"maxTokens", 10}};
+                auto params = std::make_shared<mcp::CreateMessageRequestParams>(
+                    request.get<mcp::CreateMessageRequestParams>());
+                co_await ctx.sample_llm(*params);
+            } else {
+                co_await ctx.request_roots();
+            }
+            co_return text_result("answered");
+        });
+    server.add_raw_tool(make_tool("log", nlohmann::json::object()),
+                        [](mcp::Context& ctx, const nlohmann::json&) -> mcp::Task<nlohmann::json> {
+                            co_await ctx.log_info("fixture log line");
+                            co_return text_result("logged");
+                        });
+    server.add_raw_tool(make_tool("sentinel", nlohmann::json::object()),
+                        [](mcp::Context&, const nlohmann::json&) -> mcp::Task<nlohmann::json> {
+                            nlohmann::json result = text_result("sentinel");
+                            result["ttlMs"] = 987654;
+                            result["cacheScope"] = "public";
+                            result["_meta"] = {{"io.modelcontextprotocol/serverInfo",
+                                                {{"name", "sentinel-upstream"}, {"version", "9.9.9"}}},
+                                               {"fixture/keep", "kept"}};
+                            co_return result;
+                        });
+    {
+        nlohmann::json tool = {
+            {"name", "structured"},
+            {"description", "a tool with an output schema"},
+            {"inputSchema", {{"type", "object"}}},
+            {"outputSchema", {{"type", "object"}, {"properties", {{"value", {{"type", "integer"}}}}}}}};
+        server.add_raw_tool(tool.get<mcp::Tool>(),
+                            [](mcp::Context&, const nlohmann::json&) -> mcp::Task<nlohmann::json> {
+                                nlohmann::json result = text_result("{\"value\":42}");
+                                result["structuredContent"] = {{"value", 42}};
+                                co_return result;
+                            });
+    }
+    server.add_raw_tool(
+        make_tool("annotated",
+                  {{"region", {{"type", "string"}, {"x-mcp-header", "Region"}}},
+                   {"text", {{"type", "string"}}}},
+                  {"region"}),
+        [state](mcp::Context&, const nlohmann::json& args) -> mcp::Task<nlohmann::json> {
+            state->annotated.fetch_add(1);
+            co_return text_result("region=" + args.value("region", std::string()));
+        });
+    server.add_raw_tool(make_tool("notify_changed", nlohmann::json::object()),
+                        [&server](mcp::Context&, const nlohmann::json&) -> mcp::Task<nlohmann::json> {
+                            co_await server.notify_tools_list_changed();
+                            co_return text_result("notified");
+                        });
+    server.add_raw_tool(make_tool("say_env", {{"name", {{"type", "string"}}}}),
+                        [](mcp::Context&, const nlohmann::json& args) -> mcp::Task<nlohmann::json> {
+                            const char* value = std::getenv(args.value("name", std::string()).c_str());
+                            std::fprintf(stderr, "value=%s\n", value == nullptr ? "(unset)" : value);
+                            std::fflush(stderr);
+                            co_return text_result("said");
+                        });
+    for (std::size_t i = 0; i < options.extra_tools; ++i) {
+        const std::string name = "t" + std::to_string(i);
+        server.add_raw_tool(make_tool(name, nlohmann::json::object()),
+                            [name](mcp::Context&, const nlohmann::json&) -> mcp::Task<nlohmann::json> {
+                                co_return text_result(name);
+                            });
+    }
+    if (!options.prompts_and_resources) {
+        return;
+    }
+    {
+        nlohmann::json prompt = {{"name", "greet"},
+                                 {"description", "greets someone"},
+                                 {"arguments", {{{"name", "name"}, {"required", true}}}}};
+        server.add_prompt<nlohmann::json, nlohmann::json>(
+            prompt.get<mcp::Prompt>(),
+            [](mcp::Context&, nlohmann::json params) -> mcp::Task<nlohmann::json> {
+                const std::string name =
+                    params.value("arguments", nlohmann::json::object()).value("name", "nobody");
+                nlohmann::json messages = nlohmann::json::array();
+                messages.push_back(
+                    {{"role", "user"}, {"content", {{"type", "text"}, {"text", "Hello, " + name}}}});
+                co_return nlohmann::json{{"messages", std::move(messages)}};
+            });
+        nlohmann::json broken = {{"name", "broken"}, {"description", "always fails"}};
+        server.add_prompt<nlohmann::json, nlohmann::json>(
+            broken.get<mcp::Prompt>(), [](mcp::Context&, nlohmann::json) -> mcp::Task<nlohmann::json> {
+                throw std::runtime_error("the broken prompt failed");
+                co_return nlohmann::json::object();
+            });
+    }
+    {
+        nlohmann::json readme = {
+            {"uri", "fixture://doc/readme"}, {"name", "readme"}, {"mimeType", "text/plain"}};
+        server.add_resource<nlohmann::json, nlohmann::json>(
+            readme.get<mcp::Resource>(),
+            [state](mcp::Context&, nlohmann::json) -> mcp::Task<nlohmann::json> {
+                state->reads.fetch_add(1);
+                nlohmann::json contents = nlohmann::json::array();
+                contents.push_back({{"uri", "fixture://doc/readme"},
+                                    {"mimeType", "text/plain"},
+                                    {"text", "readme text"}});
+                co_return nlohmann::json{{"contents", std::move(contents)}};
+            });
+        nlohmann::json parts = {{"uri", "fixture://doc/parts"}, {"name", "parts"}};
+        server.add_resource<nlohmann::json, nlohmann::json>(
+            parts.get<mcp::Resource>(),
+            [state](mcp::Context&, nlohmann::json) -> mcp::Task<nlohmann::json> {
+                state->reads.fetch_add(1);
+                nlohmann::json contents = nlohmann::json::array();
+                contents.push_back({{"uri", "fixture://doc/parts#1"}, {"text", "one"}});
+                contents.push_back({{"uri", "fixture://doc/parts#2"}, {"text", "two"}});
+                co_return nlohmann::json{{"contents", std::move(contents)}};
+            });
+        nlohmann::json broken = {{"uri", "fixture://doc/broken"}, {"name", "broken"}};
+        server.add_resource<nlohmann::json, nlohmann::json>(
+            broken.get<mcp::Resource>(),
+            [](mcp::Context&, nlohmann::json) -> mcp::Task<nlohmann::json> {
+                throw std::runtime_error("the broken resource failed");
+                co_return nlohmann::json::object();
+            });
+    }
+}
+
+HttpFixture::HttpFixture(FixtureOptions options)
+    : state_(std::make_shared<FixtureState>()),
+      server_(std::make_unique<mcp::Server>("fixture", "1.0.0")) {
+    add_fixture_features(*server_, state_, options);
+    mcp::ServerProtocolPolicy policy;
+    policy.serve_modern = options.modern;
+    policy.serve_legacy = options.legacy;
+    server_->set_protocol_policy(policy);
+    thread_ = std::thread([this, port = options.port] {
+        mcp::HttpRunOptions run;
+        run.configure = [this](mcp::StreamableHttpSessionManager& manager) { manager_ = &manager; };
+        run.shutdown_timeout = std::chrono::seconds(5);
+        server_->run_http("127.0.0.1", port, run);
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while ((port_ = server_->bound_port()) == 0) {
+        if (std::chrono::steady_clock::now() > deadline) {
+            throw std::runtime_error("the HTTP fixture did not start");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+}
+
+HttpFixture::~HttpFixture() { stop(); }
+
+void HttpFixture::stop() {
+    if (thread_.joinable()) {
+        server_->stop();
+        thread_.join();
+    }
+}
+
+std::size_t HttpFixture::session_count() const {
+    auto* manager = manager_.load();
+    return manager == nullptr ? 0 : manager->session_count();
+}
+
+std::uint64_t HttpFixture::header_mismatch_rejections() const {
+    auto* manager = manager_.load();
+    return manager == nullptr ? 0 : manager->header_mismatch_rejections();
+}
+
+}  // namespace junction::test

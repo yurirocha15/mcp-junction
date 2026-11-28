@@ -1,0 +1,583 @@
+#include "upstream.hpp"
+
+#include "log.hpp"
+#include "metrics.hpp"
+
+#include <junction/version.hpp>
+
+#include <mcp/client/endpoint.hpp>
+#include <mcp/client/error.hpp>
+#include <mcp/core/constants.hpp>
+#include <mcp/transport/http_client.hpp>
+#include <mcp/transport/transport.hpp>
+
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/detached.hpp>
+#include <boost/asio/redirect_error.hpp>
+#include <boost/asio/use_awaitable.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <optional>
+#include <random>
+
+namespace junction {
+
+namespace {
+
+constexpr std::size_t g_MAX_STDERR_LINE = 1024;
+constexpr std::string_view g_CLOSED_MESSAGE = "Client transport is closed";
+
+double next_jitter() {
+    thread_local std::mt19937 generator{std::random_device{}()};
+    return std::uniform_real_distribution<double>(0.0, 1.0)(generator);
+}
+
+mcp::ClientProtocol protocol_of(UpstreamProtocol protocol) {
+    switch (protocol) {
+        case UpstreamProtocol::eModern:
+            return mcp::ClientProtocol::pinned("2026-07-28");
+        case UpstreamProtocol::eLegacy:
+            return mcp::ClientProtocol::legacy();
+        case UpstreamProtocol::eAuto:
+            break;
+    }
+    return mcp::ClientProtocol::automatic();
+}
+
+/// Reads every page of one list method into @p builder.
+mcp::Task<void> walk_list(std::shared_ptr<mcp::Client> client, std::string_view method,
+                          std::string_view member, CatalogBuilder* builder,
+                          void (CatalogBuilder::*add)(const nlohmann::json&), std::size_t max_pages) {
+    nlohmann::json cursor;
+    for (std::size_t page = 0;; ++page) {
+        if (page > max_pages) {
+            throw CatalogError("an upstream list goes on for more pages than it has entries");
+        }
+        nlohmann::json params = nlohmann::json::object();
+        if (cursor.is_string()) {
+            params["cursor"] = cursor;
+        }
+        mcp::RequestOptions options;
+        options.cache_mode = mcp::CacheMode::eBypass;
+        nlohmann::json result = co_await client->send_request(method, params, options);
+        builder->add_page(result.dump().size());
+        const auto items = result.find(member);
+        if (items != result.end() && items->is_array()) {
+            for (const auto& item : *items) {
+                (builder->*add)(item);
+            }
+        }
+        const auto next = result.find("nextCursor");
+        if (next == result.end() || !next->is_string()) {
+            co_return;
+        }
+        cursor = *next;
+    }
+}
+
+}  // namespace
+
+std::chrono::milliseconds restart_backoff(std::size_t attempt, std::chrono::milliseconds initial,
+                                          std::chrono::milliseconds max, double jitter) {
+    double base = static_cast<double>(initial.count());
+    for (std::size_t i = 0; i < attempt && base < static_cast<double>(max.count()); ++i) {
+        base *= 2;
+    }
+    base = std::min(base, static_cast<double>(max.count()));
+    const double spread = 0.8 + 0.4 * std::clamp(jitter, 0.0, 1.0);
+    const double delay = std::min(base * spread, static_cast<double>(max.count()));
+    return std::chrono::milliseconds(static_cast<std::int64_t>(std::llround(delay)));
+}
+
+std::map<std::string, std::string> child_environment(const UpstreamConfig& config,
+                                                     const EnvLookup& env) {
+    std::map<std::string, std::string> variables;
+    for (const char* name : {"PATH", "HOME", "LANG", "TZ"}) {
+        if (auto value = env(name)) {
+            variables[name] = *value;
+        }
+    }
+    for (const auto& [name, value] : config.env) {
+        variables[name] = value;
+    }
+    return variables;
+}
+
+struct Upstream::Session {
+    explicit Session(std::size_t slot) : index(slot) {}
+
+    std::size_t index;
+    std::mutex mutex;
+    std::shared_ptr<mcp::Client> client;
+    /// Calls may go to this session.
+    std::atomic<bool> up{false};
+    /// Counts the clients built for this session; a process end of an older one is ignored.
+    std::atomic<std::uint64_t> generation{0};
+    /// Process ends of the current client, which the SDK restarts within max_restarts.
+    std::atomic<std::size_t> exits{0};
+    /// The current client has connected and read its catalog.
+    std::atomic<bool> serving{false};
+    std::size_t rebuild_attempt = 0;
+    std::shared_ptr<boost::asio::steady_timer> timer;
+
+    std::shared_ptr<mcp::Client> current() {
+        std::scoped_lock lock(mutex);
+        return client;
+    }
+};
+
+Upstream::Upstream(UpstreamConfig config, const Config& global, const mcp::Executor& executor,
+                   Logger& logger, Metrics& metrics, EnvLookup env)
+    : config_(std::move(config)),
+      global_(global),
+      executor_(executor),
+      logger_(logger),
+      metrics_(metrics),
+      upstream_metrics_(&metrics.upstream(config_.id)),
+      env_(std::move(env)),
+      limit_(config_.max_inflight),
+      circuit_(global.circuit_failure_threshold, global.circuit_open_time) {
+    for (std::size_t i = 0; i < config_.clients; ++i) {
+        sessions_.push_back(std::make_shared<Session>(i));
+    }
+}
+
+Upstream::~Upstream() = default;
+
+std::shared_ptr<mcp::Client> Upstream::make_client(const std::shared_ptr<Session>& session) {
+    const std::uint64_t generation = ++session->generation;
+    session->exits = 0;
+    session->serving = false;
+
+    mcp::ClientOptions options;
+    options.protocol = protocol_of(config_.protocol);
+    options.request_timeout = global_.call_timeout;
+    // The gateway passes results on without checking them against output schemas.
+    options.validate_tool_schemas = false;
+    std::weak_ptr<Upstream> weak = weak_from_this();
+    options.on_protocol_error = [weak](const mcp::Error& error) {
+        if (auto self = weak.lock()) {
+            self->logger_.debug(
+                "upstream_protocol_error",
+                {{"upstream", self->config_.id}, {"code", error.code}, {"message", error.message}});
+        }
+    };
+
+    std::shared_ptr<mcp::ITransport> transport;
+    if (config_.launched()) {
+        mcp::StdioProcessOptions process;
+        process.command = config_.command.front();
+        process.arguments.assign(config_.command.begin() + 1, config_.command.end());
+        process.environment = child_environment(config_, env_);
+        process.inherit_environment = false;
+        process.working_directory = config_.cwd;
+        process.stderr_mode =
+            config_.log_stderr ? mcp::StderrMode::eCapture : mcp::StderrMode::eDiscard;
+        if (config_.log_stderr) {
+            process.on_stderr_line = [weak](std::string_view line) {
+                if (auto self = weak.lock()) {
+                    self->logger_.info("upstream_stderr",
+                                       {{"upstream", self->config_.id},
+                                        {"line", std::string(line.substr(0, g_MAX_STDERR_LINE))}});
+                }
+            };
+        }
+        std::weak_ptr<Session> weak_session = session;
+        process.on_exit = [weak, weak_session, generation](const mcp::ProcessExit& exit) {
+            auto self = weak.lock();
+            auto owner = weak_session.lock();
+            if (self && owner) {
+                self->on_process_exit(owner, generation, exit.requested);
+            }
+        };
+        process.max_message_bytes = global_.response_cap_bytes();
+        process.own_process_tree = true;
+        mcp::StdioRestartPolicy restart;
+        restart.max_restarts = config_.max_restarts;
+        // A launched server that exits while the gateway runs is not done: start it again.
+        restart.restart_after_clean_exit = true;
+        auto endpoint = mcp::Endpoint::stdio(std::move(process), restart);
+        transport = endpoint.make_transport(executor_);
+        running_children_.fetch_add(1);
+        metrics_.child_started();
+    } else {
+        mcp::HttpEndpointOptions http;
+        const std::size_t cap = global_.response_cap_bytes();
+        const bool counts_exclusions = session->index == 0;
+        http.configure = [weak, cap, counts_exclusions](mcp::HttpClientTransport& client_transport) {
+            client_transport.set_max_message_bytes(cap);
+            client_transport.set_warning_handler([weak, counts_exclusions](const std::string& warning) {
+                if (auto self = weak.lock()) {
+                    if (counts_exclusions) {
+                        self->upstream_metrics_->catalog_excluded.fetch_add(1);
+                    }
+                    self->logger_.warn("upstream_warning",
+                                       {{"upstream", self->config_.id}, {"warning", warning}});
+                }
+            });
+        };
+        transport = mcp::Endpoint::http(config_.url, std::move(http)).make_transport(executor_);
+    }
+
+    auto client = std::make_shared<mcp::Client>(std::move(transport), executor_, std::move(options));
+    {
+        // Stored at once, so close() reaches a session that is still connecting.
+        std::scoped_lock lock(session->mutex);
+        session->client = client;
+    }
+    if (closing_) {
+        ++session->generation;
+        client->close();
+        throw mcp::McpError(mcp::constants::jsonrpc::g_CONNECTION_CLOSED, "the gateway is stopping");
+    }
+    client->on_notification("notifications/message", [weak](const nlohmann::json&) {
+        if (auto self = weak.lock()) {
+            self->metrics_.drop(DroppedKind::eLog);
+        }
+    });
+    client->on_notification("notifications/resources/updated", [weak](const nlohmann::json&) {
+        if (auto self = weak.lock()) {
+            self->metrics_.drop(DroppedKind::eResourceUpdated);
+        }
+    });
+    for (const char* method : {"notifications/tools/list_changed", "notifications/prompts/list_changed",
+                               "notifications/resources/list_changed"}) {
+        client->on_notification(method, [weak](const nlohmann::json&) {
+            if (auto self = weak.lock()) {
+                if (self->upstream_metrics_->catalog_stale.exchange(1) == 0) {
+                    self->logger_.warn("upstream_catalog_stale", {{"upstream", self->config_.id}});
+                }
+            }
+        });
+    }
+    return client;
+}
+
+void Upstream::on_process_exit(const std::shared_ptr<Session>& session, std::uint64_t generation,
+                               bool requested) {
+    running_children_.fetch_sub(1);
+    metrics_.child_ended();
+    if (closing_ || generation != session->generation.load()) {
+        return;
+    }
+    if (!session->serving) {
+        // The server ended while its session connected or read the catalog, so that start fails.
+        // Closing the client now keeps the SDK from starting the server again unseen.
+        ++session->generation;
+        if (auto client = session->current()) {
+            client->close();
+        }
+        return;
+    }
+    if (requested) {
+        // The transport ended the process itself: the server wrote a message over the limit.
+        metrics_.reject(Rejection::eTooLarge);
+        logger_.warn("upstream_message_too_large",
+                     {{"upstream", config_.id}, {"limit_bytes", global_.response_cap_bytes()}});
+    }
+    const std::size_t exits = ++session->exits;
+    if (exits <= config_.max_restarts) {
+        // The SDK starts the server again; the calls it was answering failed.
+        running_children_.fetch_add(1);
+        metrics_.child_started();
+        upstream_metrics_->restarts.fetch_add(1);
+        logger_.warn("upstream_restarted", {{"upstream", config_.id}, {"restart", exits}});
+        return;
+    }
+    session->up = false;
+    session->serving = false;
+    update_up();
+    logger_.warn("upstream_session_ended", {{"upstream", config_.id}, {"session", session->index}});
+    schedule_rebuild(session);
+}
+
+mcp::Task<Catalog> Upstream::open_session(std::shared_ptr<Session> session, bool count_exclusions) {
+    auto client = make_client(session);
+    try {
+        bool has_tools = false;
+        bool has_prompts = false;
+        bool has_resources = false;
+        {
+            const auto connected = co_await client->connect("mcp-junction", g_VERSION);
+            has_tools = connected.capabilities.tools.has_value();
+            has_prompts = connected.capabilities.prompts.has_value();
+            has_resources = connected.capabilities.resources.has_value();
+        }
+        CatalogLimits limits;
+        limits.max_items = global_.max_catalog_items;
+        limits.max_bytes = global_.max_catalog_bytes;
+        limits.max_entry_bytes = global_.max_entry_bytes;
+        limits.max_description_chars = global_.max_description_chars;
+        auto builder =
+            std::make_unique<CatalogBuilder>(config_.id, limits, count_exclusions ? &logger_ : nullptr);
+        const std::size_t max_pages = global_.max_catalog_items + 1;
+        if (has_tools) {
+            co_await walk_list(client, "tools/list", "tools", builder.get(), &CatalogBuilder::add_tool,
+                               max_pages);
+        }
+        if (has_prompts) {
+            co_await walk_list(client, "prompts/list", "prompts", builder.get(),
+                               &CatalogBuilder::add_prompt, max_pages);
+        }
+        if (has_resources) {
+            co_await walk_list(client, "resources/list", "resources", builder.get(),
+                               &CatalogBuilder::add_resource, max_pages);
+        }
+        Catalog catalog = std::move(*builder).finish();
+        if (closing_) {
+            throw mcp::McpError(mcp::constants::jsonrpc::g_CONNECTION_CLOSED,
+                                "the gateway is stopping");
+        }
+        session->serving = true;
+        session->up = true;
+        co_return catalog;
+    } catch (...) {
+        // Not this session's client any more: its process end is not a restart.
+        ++session->generation;
+        client->close();
+        std::scoped_lock lock(session->mutex);
+        if (session->client == client) {
+            session->client.reset();
+        }
+        throw;
+    }
+}
+
+mcp::Task<Catalog> Upstream::start() {
+    Catalog first;
+    try {
+        for (std::size_t i = 0; i < sessions_.size(); ++i) {
+            Catalog catalog = co_await open_session(sessions_[i], i == 0);
+            if (i == 0) {
+                first = std::move(catalog);
+                std::scoped_lock lock(fingerprint_mutex_);
+                fingerprint_ = first.fingerprint();
+            } else {
+                std::scoped_lock lock(fingerprint_mutex_);
+                if (catalog.fingerprint() != fingerprint_) {
+                    throw CatalogError("upstream " + config_.id +
+                                       " listed different entries on another session");
+                }
+            }
+        }
+    } catch (...) {
+        for (const auto& session : sessions_) {
+            session->up = false;
+            session->serving = false;
+            ++session->generation;
+            if (auto client = session->current()) {
+                client->close();
+            }
+            std::scoped_lock lock(session->mutex);
+            session->client.reset();
+        }
+        update_up();
+        throw;
+    }
+    upstream_metrics_->catalog_items = first.items();
+    upstream_metrics_->catalog_excluded.fetch_add(first.excluded);
+    upstream_metrics_->catalog_trimmed.fetch_add(first.trimmed);
+    update_up();
+    co_return first;
+}
+
+std::shared_ptr<mcp::Client> Upstream::pick() {
+    const std::size_t count = sessions_.size();
+    const std::size_t start = next_.fetch_add(1, std::memory_order_relaxed);
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& session = sessions_[(start + i) % count];
+        if (session->up.load(std::memory_order_acquire)) {
+            if (auto client = session->current()) {
+                return client;
+            }
+        }
+    }
+    return nullptr;
+}
+
+mcp::Task<nlohmann::json> Upstream::request(std::string_view method, const nlohmann::json& params) {
+    auto client = pick();
+    if (!client) {
+        throw mcp::McpError(mcp::constants::jsonrpc::g_CONNECTION_CLOSED,
+                            "no session with the upstream is up");
+    }
+    // nlohmann_json before 3.12 cannot convert a const json to an optional implicitly.
+    const std::optional<nlohmann::json> request_params(std::in_place, params);
+    try {
+        co_return co_await client->send_request(method, request_params);
+    } catch (const mcp::McpError& error) {
+        // A client whose read loop stopped stays closed: rebuild its session.
+        if (error.code() == mcp::constants::jsonrpc::g_CONNECTION_CLOSED &&
+            error.message() == g_CLOSED_MESSAGE && !closing_) {
+            for (const auto& session : sessions_) {
+                if (session->current() == client && session->up.exchange(false)) {
+                    session->serving = false;
+                    update_up();
+                    schedule_rebuild(session);
+                }
+            }
+        }
+        throw;
+    }
+}
+
+bool Upstream::available() const {
+    if (!circuit_.allows_calls()) {
+        return false;
+    }
+    return std::any_of(sessions_.begin(), sessions_.end(),
+                       [](const auto& session) { return session->up.load(); });
+}
+
+void Upstream::record_call(bool reached) {
+    if (config_.launched()) {
+        return;
+    }
+    const bool was_closed = circuit_.allows_calls();
+    if (reached) {
+        circuit_.record_success();
+    } else {
+        circuit_.record_failure();
+    }
+    if (was_closed != circuit_.allows_calls()) {
+        logger_.warn(circuit_.allows_calls() ? "upstream_circuit_closed" : "upstream_circuit_opened",
+                     {{"upstream", config_.id}});
+        update_up();
+    }
+}
+
+void Upstream::update_up() { upstream_metrics_->up = available() ? 1 : 0; }
+
+void Upstream::supervise() {
+    if (config_.launched() || closing_) {
+        return;
+    }
+    circuit_timer_ = std::make_shared<boost::asio::steady_timer>(executor_.get());
+    boost::asio::co_spawn(executor_.get(), watch_circuit(), boost::asio::detached);
+}
+
+mcp::Task<void> Upstream::watch_circuit() {
+    auto self = shared_from_this();
+    auto timer = circuit_timer_;
+    const auto interval = std::max(std::chrono::milliseconds(10), global_.circuit_open_time / 4);
+    while (!closing_) {
+        timer->expires_after(interval);
+        boost::system::error_code ignored;
+        co_await timer->async_wait(boost::asio::redirect_error(boost::asio::use_awaitable, ignored));
+        if (closing_ || !circuit_.take_probe()) {
+            continue;
+        }
+        bool reached = true;
+        try {
+            auto client = sessions_.front()->current();
+            if (!client) {
+                throw mcp::McpError(mcp::constants::jsonrpc::g_CONNECTION_CLOSED, "no session");
+            }
+            nlohmann::json params = nlohmann::json::object();
+            co_await client->send_request("tools/list", params);
+        } catch (const mcp::McpError& error) {
+            // Any answer, an error one included, shows the upstream is back.
+            reached = error.code() != mcp::constants::jsonrpc::g_CONNECTION_CLOSED &&
+                      error.code() != mcp::constants::jsonrpc::g_REQUEST_TIMEOUT;
+        } catch (const std::exception&) {
+            reached = false;
+        }
+        if (reached) {
+            circuit_.record_success();
+            logger_.info("upstream_circuit_closed", {{"upstream", config_.id}});
+        } else {
+            circuit_.record_failure();
+        }
+        update_up();
+    }
+}
+
+void Upstream::schedule_rebuild(std::shared_ptr<Session> session) {
+    if (closing_) {
+        return;
+    }
+    boost::asio::co_spawn(executor_.get(), rebuild(std::move(session)), boost::asio::detached);
+}
+
+mcp::Task<void> Upstream::rebuild(std::shared_ptr<Session> session) {
+    auto self = shared_from_this();
+    {
+        // The ended client is closed here, outside its own callbacks.
+        std::shared_ptr<mcp::Client> ended;
+        {
+            std::scoped_lock lock(session->mutex);
+            ended = std::move(session->client);
+        }
+        ++session->generation;
+        if (ended) {
+            ended->close();
+        }
+    }
+    if (!session->timer) {
+        session->timer = std::make_shared<boost::asio::steady_timer>(executor_.get());
+    }
+    auto timer = session->timer;
+    while (!closing_) {
+        const auto delay = restart_backoff(session->rebuild_attempt++, global_.restart_backoff_initial,
+                                           global_.restart_backoff_max, next_jitter());
+        logger_.info(
+            "upstream_rebuild_scheduled",
+            {{"upstream", config_.id}, {"session", session->index}, {"delay_ms", delay.count()}});
+        timer->expires_after(delay);
+        boost::system::error_code ignored;
+        co_await timer->async_wait(boost::asio::redirect_error(boost::asio::use_awaitable, ignored));
+        if (closing_) {
+            co_return;
+        }
+        bool rebuilt = false;
+        bool changed = false;
+        upstream_metrics_->restarts.fetch_add(1);
+        try {
+            Catalog catalog = co_await open_session(session, false);
+            std::scoped_lock lock(fingerprint_mutex_);
+            changed = catalog.fingerprint() != fingerprint_;
+            rebuilt = true;
+        } catch (const std::exception& error) {
+            logger_.warn("upstream_rebuild_failed",
+                         {{"upstream", config_.id}, {"error", error.what()}});
+        }
+        if (rebuilt) {
+            session->rebuild_attempt = 0;
+            if (changed && upstream_metrics_->catalog_stale.exchange(1) == 0) {
+                logger_.warn("upstream_catalog_stale", {{"upstream", config_.id}});
+            }
+            logger_.info("upstream_rebuilt", {{"upstream", config_.id}, {"session", session->index}});
+            update_up();
+            co_return;
+        }
+    }
+}
+
+void Upstream::close() {
+    closing_ = true;
+    if (circuit_timer_) {
+        circuit_timer_->cancel();
+    }
+    for (const auto& session : sessions_) {
+        session->up = false;
+        if (session->timer) {
+            session->timer->cancel();
+        }
+        if (auto client = session->current()) {
+            client->close();
+        }
+    }
+    update_up();
+}
+
+void Upstream::release() {
+    for (const auto& session : sessions_) {
+        std::scoped_lock lock(session->mutex);
+        session->client.reset();
+        session->timer.reset();
+    }
+    circuit_timer_.reset();
+}
+
+}  // namespace junction

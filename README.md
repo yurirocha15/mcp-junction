@@ -1,0 +1,86 @@
+# mcp-junction
+
+mcp-junction is a gateway for the [Model Context Protocol](https://modelcontextprotocol.io). It
+starts or connects to several MCP servers and serves their tools, prompts and resources to clients
+on one Streamable HTTP endpoint. It is built on the
+[MCP C++ SDK](https://github.com/yurirocha15/mcp-cpp-sdk).
+
+## What it does
+
+- Serves tools (`tools/list`, `tools/call`), prompts (`prompts/list`, `prompts/get`) and resources
+  (`resources/list`, `resources/read`) from every configured server. Clients may speak protocol
+  revision 2026-07-28 or any earlier revision back to 2024-11-05.
+- Reaches each server over standard input and output (the gateway launches it) or over plain
+  `http://` Streamable HTTP. For each server it uses revision 2026-07-28, the earlier revisions or
+  whichever the server offers.
+- Prefixes every tool and prompt name with the server's id (`files__read_file`), and maps
+  resource URIs to `mcpj://<server>/<encoded URI>`, so names from different servers never clash.
+- Refuses a call it cannot take at once instead of queueing it. It limits how many calls run at
+  once in total and per server, and how large an answer may be. At start it refuses a
+  configuration whose limits could exceed its memory budget.
+- Starts a launched server again when it exits, and reconnects to a server it lost, with capped
+  backoff. It stops calling an HTTP server that keeps failing until a probe reaches it again.
+- Serves Prometheus metrics, liveness and readiness on a separate admin port, and writes one JSON
+  log line per event.
+
+The gateway reads each server's catalog once, when it starts. A server that changes its tools,
+prompts or resources later needs a gateway restart for clients to see the change.
+
+Tool and prompt descriptions, schemas and resource text come from the servers, and the gateway
+passes them on as they are, within its length limits. Configure only servers whose text you are
+willing to show to your clients' models.
+
+## Not supported yet
+
+Completion, progress notifications, cancellation forwarding, configuration reload, a standard
+input and output endpoint for clients, client authentication, TLS on either side, credentials for
+HTTP servers, and live catalogs. A server's own requests to the client (elicitation, sampling,
+roots) get an error and are never passed on. Resource templates, subscriptions and the servers'
+log notifications are not passed on either.
+
+The gateway does not authenticate its clients. It listens on a loopback address unless the
+configuration asks for another address with `insecure_bind`.
+
+## Build
+
+The gateway needs a C++20 compiler, CMake 3.20 or later, Boost 1.74 to 1.90, nlohmann_json
+3.10.5 or later and OpenSSL 3. CI builds it with GCC on Ubuntu 22.04 and 24.04 and with Apple
+Clang on macOS. CMake fetches the SDK at the commit `CMakeLists.txt` names.
+
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+`-DMCP_JUNCTION_BUILD_TESTS=OFF` builds the gateway only. A container image builds from the
+`Dockerfile`:
+
+```sh
+docker build -t mcp-junction .
+```
+
+## Run
+
+The configuration is a JSON file owned by the user the gateway runs as (or by root) that no
+group or other user may write.
+[`examples/junction.json`](examples/junction.json) is a starting point, and
+[docs/configuration.md](docs/configuration.md) describes every key.
+
+```sh
+install -m 600 examples/junction.json junction.json
+mcp-junction --config junction.json --check
+mcp-junction --config junction.json
+```
+
+`--check` reads and checks the file, then exits. Clients connect to `http://127.0.0.1:8080/mcp`
+with the example file. [docs/operations.md](docs/operations.md) describes errors, metrics, logs,
+readiness and shutdown.
+
+## Contributing
+
+See [docs/contributing.md](docs/contributing.md).
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).

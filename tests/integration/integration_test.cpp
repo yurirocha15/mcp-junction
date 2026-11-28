@@ -1,0 +1,407 @@
+#include "test_helpers.hpp"
+
+#include <mcp/client/error.hpp>
+
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <filesystem>
+#include <future>
+#include <set>
+#include <thread>
+
+namespace junction::test {
+namespace {
+
+constexpr std::size_t g_FIXTURE_TOOLS = 13;  // echo ... say_env, without t0...
+
+TEST(StaticCatalogPaging, WalksThousandEntriesOnce) {
+    FixtureOptions options;
+    options.extra_tools = 1000;
+    HttpFixture upstream(options);
+    GatewayRunner runner(test_config({{"big", http_upstream(upstream.url(), "modern")}}));
+    for (const bool modern : {true, false}) {
+        auto client = connect_client(runner.url(), modern);
+        std::size_t pages = 0;
+        const auto names = all_tool_names(*client, &pages);
+        const std::set<std::string> unique(names.begin(), names.end());
+        EXPECT_EQ(names.size(), 1000 + g_FIXTURE_TOOLS) << "modern=" << modern;
+        EXPECT_EQ(unique.size(), names.size()) << "a tool was listed twice";
+        EXPECT_GE(pages, 11U) << "100 entries per page";
+        EXPECT_TRUE(unique.contains("big__t999"));
+        EXPECT_TRUE(unique.contains("big__echo"));
+    }
+}
+
+TEST(CatalogBuilder, SkipsBadEntriesAndCountsThem) {
+    ScriptedUpstream upstream;
+    const nlohmann::json schema = {{"type", "object"}};
+    nlohmann::json tools = nlohmann::json::array();
+    tools.push_back({{"name", "echo"}, {"inputSchema", schema}});
+    tools.push_back({{"name", "bad name!"}, {"inputSchema", schema}});
+    tools.push_back({{"name", std::string(126, 'n')}, {"inputSchema", schema}});
+    tools.push_back(
+        {{"name", "huge"}, {"description", std::string(70 * 1024, 'd')}, {"inputSchema", schema}});
+    tools.push_back({{"name", "schemaless"}, {"inputSchema", "not a schema"}});
+    tools.push_back({{"description", "no name"}, {"inputSchema", schema}});
+    tools.push_back({{"name", "echo"}, {"inputSchema", schema}});
+    tools.push_back({{"name", "array_input"}, {"inputSchema", {{"type", "array"}}}});
+    tools.push_back(
+        {{"name", "bad_header"},
+         {"inputSchema",
+          {{"type", "object"}, {"properties", {{"o", {{"type", "object"}, {"x-mcp-header", "O"}}}}}}}});
+    tools.push_back(
+        {{"name", "long_text"}, {"description", std::string(3000, 'w')}, {"inputSchema", schema}});
+    upstream.set_tools(tools);
+
+    GatewayRunner runner(test_config({{"s", http_upstream(upstream.url(), "modern")}}));
+    auto client = connect_client(runner.url(), true);
+    const auto names = all_tool_names(*client);
+    EXPECT_EQ(std::set<std::string>(names.begin(), names.end()),
+              (std::set<std::string>{"s__echo", "s__long_text"}));
+    const auto text = metrics_text(runner);
+    EXPECT_EQ(metric_value(text, "junction_catalog_excluded_total{upstream=\"s\"}"), 8.0) << text;
+    EXPECT_EQ(metric_value(text, "junction_catalog_trimmed_total{upstream=\"s\"}"), 1.0);
+    EXPECT_EQ(metric_value(text, "junction_catalog_items{upstream=\"s\"}"), 2.0);
+    for (const char* reason : {"name cannot be listed", "larger than limits.max_entry_bytes",
+                               "input schema is not an object", "malformed entry", "listed twice"}) {
+        EXPECT_TRUE(runner.logged(reason)) << reason;
+    }
+}
+
+TEST(CatalogCaps, OverCapUpstreamFailsReadiness) {
+    {
+        ScriptedUpstream upstream;
+        nlohmann::json tools = nlohmann::json::array();
+        for (int i = 0; i < 5001; ++i) {
+            tools.push_back({{"name", "t" + std::to_string(i)}, {"inputSchema", {{"type", "object"}}}});
+        }
+        upstream.set_tools(tools);
+        GatewayRunner runner(test_config({{"many", http_upstream(upstream.url(), "modern")}}), false);
+        EXPECT_TRUE(GatewayRunner::wait_for([&] { return upstream.requests("tools/list") >= 3; }))
+            << "the start is retried";
+        EXPECT_FALSE(runner.gateway().ready());
+        EXPECT_TRUE(runner.logged("max_catalog_items"));
+        const auto ready = http_request(runner.admin_port(), "GET", "/readyz");
+        EXPECT_EQ(ready.status, 503U);
+        EXPECT_FALSE(nlohmann::json::parse(ready.body)["upstreams"]["many"]["listed"].get<bool>());
+    }
+    {
+        // 140 entries of about 60 KiB each, 40 to a page: each page is under the message limit and
+        // each entry under the entry limit, but together they are over 8 MiB.
+        nlohmann::json tools = nlohmann::json::array();
+        for (int i = 0; i < 140; ++i) {
+            tools.push_back({{"name", "t" + std::to_string(i)},
+                             {"description", std::string(60 * 1024, 'd')},
+                             {"inputSchema", {{"type", "object"}}}});
+        }
+        ScriptedUpstream upstream(
+            [tools](const nlohmann::json& message) -> std::optional<ScriptedReply> {
+                if (message.value("method", "") != "tools/list") {
+                    return std::nullopt;
+                }
+                const auto params = message.value("params", nlohmann::json::object());
+                const std::size_t start = std::stoul(params.value("cursor", std::string("0")));
+                nlohmann::json page = {{"tools", nlohmann::json::array()}};
+                for (std::size_t i = start; i < std::min(start + 40, tools.size()); ++i) {
+                    page["tools"].push_back(tools[i]);
+                }
+                if (start + 40 < tools.size()) {
+                    page["nextCursor"] = std::to_string(start + 40);
+                }
+                return ScriptedUpstream::result(message, page);
+            });
+        GatewayRunner runner(test_config({{"wide", http_upstream(upstream.url(), "modern")}}), false);
+        EXPECT_TRUE(GatewayRunner::wait_for([&] { return runner.logged("max_catalog_bytes"); }));
+        EXPECT_FALSE(runner.gateway().ready());
+    }
+    {
+        ScriptedUpstream upstream;
+        nlohmann::json tools = nlohmann::json::array();
+        tools.push_back({{"name", "wordy"},
+                         {"description", std::string(2049, 'w')},
+                         {"inputSchema", {{"type", "object"}}}});
+        upstream.set_tools(tools);
+        GatewayRunner runner(test_config({{"cut", http_upstream(upstream.url(), "modern")}}));
+        auto client = connect_client(runner.url(), true);
+        const auto listed = client->sync().list_tools();
+        ASSERT_EQ(listed.tools.size(), 1U);
+        EXPECT_EQ(listed.tools[0].description.value_or("").size(), 2048U);
+        EXPECT_EQ(
+            metric_value(metrics_text(runner), "junction_catalog_trimmed_total{upstream=\"cut\"}"),
+            1.0);
+    }
+}
+
+TEST(MirroredArguments, CallsAfterStartAndAfterRestart) {
+    FixtureOptions modern_only;
+    modern_only.legacy = false;
+    HttpFixture modern(modern_only);
+    FixtureOptions legacy_only;
+    legacy_only.modern = false;
+    HttpFixture legacy(legacy_only);
+    const auto count_file = test_dir() + "/count";
+    std::filesystem::remove(count_file);
+    GatewayRunner runner(test_config(
+        {{"web", http_upstream(modern.url(), "modern")},
+         {"old", http_upstream(legacy.url(), "legacy")},
+         {"local", stdio_upstream({"--count-file", count_file}, "legacy", {{"max_restarts", 5}})}}));
+    auto client = connect_client(runner.url(), true);
+    for (int i = 0; i < 200; ++i) {
+        const auto outcome =
+            call_tool(*client, "web__annotated", {{"region", "eu-" + std::to_string(i)}});
+        ASSERT_FALSE(outcome.threw || outcome.is_error) << outcome.text;
+        EXPECT_EQ(outcome.text, "region=eu-" + std::to_string(i));
+    }
+    EXPECT_EQ(modern.state().annotated.load(), 200U) << "each call ran exactly once";
+    EXPECT_EQ(modern.header_mismatch_rejections(), 0U);
+
+    // Both sessions of the legacy upstream exist and carry calls.
+    for (int i = 0; i < 20; ++i) {
+        ASSERT_FALSE(call_tool(*client, "old__echo", {{"text", "x"}}).is_error);
+    }
+    EXPECT_EQ(legacy.session_count(), 2U);
+    EXPECT_EQ(legacy.state().echoes.load(), 20U);
+
+    // After the launched server restarts, its calls go on.
+    EXPECT_EQ(call_tool(*client, "local__count").text, "1");
+    const auto crashed = call_tool(*client, "local__crash");
+    EXPECT_TRUE(crashed.is_error) << crashed.text;
+    EXPECT_EQ(crashed.text.rfind("upstream unavailable", 0), 0U) << crashed.text;
+    std::size_t succeeded = 0;
+    for (int i = 0; i < 200; ++i) {
+        const auto outcome = call_tool(*client, "local__count");
+        succeeded += outcome.is_error || outcome.threw ? 0 : 1;
+    }
+    EXPECT_EQ(succeeded, 200U);
+    EXPECT_EQ(count_lines(count_file), 201U) << "each call ran exactly once";
+}
+
+TEST(ErrorMapping, RegisteredHandlerPaths) {
+    ScriptedUpstream failing([](const nlohmann::json& message) -> std::optional<ScriptedReply> {
+        if (message.value("method", "") == "tools/call") {
+            return ScriptedUpstream::error(message, -32000, "the upstream failed: boom");
+        }
+        return std::nullopt;
+    });
+    auto stopped = std::make_unique<HttpFixture>();
+    HttpFixture slow;
+    auto config = test_config({{"fail", http_upstream(failing.url(), "modern")},
+                               {"gone", http_upstream(stopped->url(), "modern")},
+                               {"slow", http_upstream(slow.url(), "modern")}});
+    config["limits"]["call_timeout_ms"] = 500;
+    GatewayRunner runner(config);
+    auto client = connect_client(runner.url(), true);
+
+    const auto error = call_tool(*client, "fail__echo", {{"text", "x"}});
+    EXPECT_TRUE(error.is_error);
+    EXPECT_EQ(error.text.rfind("upstream error", 0), 0U) << error.text;
+    EXPECT_NE(error.text.find("boom"), std::string::npos);
+
+    stopped.reset();
+    const auto unreachable = call_tool(*client, "gone__echo", {{"text", "x"}});
+    EXPECT_TRUE(unreachable.is_error);
+    EXPECT_EQ(unreachable.text.rfind("upstream unavailable", 0), 0U) << unreachable.text;
+
+    const auto timed_out = call_tool(*client, "slow__slow", {{"ms", 3000}});
+    EXPECT_TRUE(timed_out.is_error);
+    EXPECT_EQ(timed_out.text.rfind("upstream timed out", 0), 0U) << timed_out.text;
+
+    const auto unknown = call_tool(*client, "fail__missing");
+    EXPECT_TRUE(unknown.threw);
+    EXPECT_EQ(unknown.code, -32602) << unknown.text;
+}
+
+TEST(OutputSchema, ForwardedToolsListNoSchemaAndPassStructuredContent) {
+    HttpFixture upstream;
+    GatewayRunner runner(test_config({{"web", http_upstream(upstream.url(), "modern")}}));
+    for (const bool modern : {true, false}) {
+        auto client = connect_client(runner.url(), modern);
+        const auto raw = client->sync().send_request("tools/list", nlohmann::json::object());
+        bool listed = false;
+        for (const auto& tool : raw.at("tools")) {
+            EXPECT_FALSE(tool.contains("outputSchema")) << tool.dump();
+            listed = listed || tool.at("name") == "web__structured";
+        }
+        EXPECT_TRUE(listed);
+        const auto result = client->sync().call_tool("web__structured", nlohmann::json::object());
+        ASSERT_TRUE(result.structuredContent);
+        EXPECT_EQ(*result.structuredContent, (nlohmann::json{{"value", 42}}));
+        EXPECT_FALSE(result.isError.value_or(false));
+    }
+}
+
+TEST(UpstreamRestart, InFlightToolCallBecomesErrorResult) {
+    GatewayRunner runner(test_config({{"local", stdio_upstream({}, "legacy", {{"max_restarts", 3}})}}));
+    auto slow_client = connect_client(runner.url(), true);
+    auto client = connect_client(runner.url(), true);
+    auto in_flight = std::async(
+        std::launch::async, [&] { return call_tool(*slow_client, "local__slow", {{"ms", 10000}}); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    (void)call_tool(*client, "local__crash");
+    const auto ended = in_flight.get();
+    EXPECT_TRUE(ended.is_error);
+    EXPECT_EQ(ended.text.rfind("upstream unavailable", 0), 0U) << ended.text;
+
+    EXPECT_TRUE(GatewayRunner::wait_for([&] {
+        const auto outcome = call_tool(*client, "local__echo", {{"text", "back"}});
+        return !outcome.is_error && outcome.text == "back";
+    }));
+    const auto text = metrics_text(runner);
+    EXPECT_EQ(metric_value(text, "junction_catalog_stale{upstream=\"local\"}"), 0.0);
+    EXPECT_EQ(metric_value(text, "junction_upstream_restarts_total{upstream=\"local\"}"), 1.0);
+}
+
+TEST(Notifications, UnsupportedUpstreamNotificationsAreDroppedAndCounted) {
+    GatewayRunner runner(test_config({{"local", stdio_upstream({}, "legacy")}}));
+    auto client = connect_client(runner.url(), true);
+    EXPECT_FALSE(call_tool(*client, "local__log").is_error);
+    EXPECT_TRUE(GatewayRunner::wait_for(
+        [&] { return runner.gateway().metrics().dropped(DroppedKind::eLog) >= 1; }));
+    EXPECT_EQ(metric_value(metrics_text(runner), "junction_catalog_stale{upstream=\"local\"}"), 0.0);
+    EXPECT_FALSE(call_tool(*client, "local__notify_changed").is_error);
+    EXPECT_TRUE(GatewayRunner::wait_for([&] {
+        return metric_value(metrics_text(runner), "junction_catalog_stale{upstream=\"local\"}") == 1.0;
+    }));
+    EXPECT_TRUE(runner.logged("upstream_catalog_stale"));
+}
+
+TEST(EraPairs, ForwardedCallsExecuteExactlyOnce) {
+    FixtureOptions modern_only;
+    modern_only.legacy = false;
+    HttpFixture modern(modern_only);
+    FixtureOptions legacy_only;
+    legacy_only.modern = false;
+    HttpFixture legacy(legacy_only);
+    GatewayRunner runner(test_config({{"mod", http_upstream(modern.url(), "modern")},
+                                      {"leg", http_upstream(legacy.url(), "legacy")}}));
+    std::uint64_t expected = 0;
+    for (const bool downstream_modern : {true, false}) {
+        auto client = connect_client(runner.url(), downstream_modern);
+        const auto names = all_tool_names(*client);
+        const std::set<std::string> listed(names.begin(), names.end());
+        EXPECT_TRUE(listed.contains("mod__count"));
+        EXPECT_TRUE(listed.contains("leg__count"));
+        for (int i = 0; i < 50; ++i) {
+            ASSERT_FALSE(call_tool(*client, "mod__count").is_error);
+            ASSERT_FALSE(call_tool(*client, "leg__count").is_error);
+        }
+        expected += 50;
+        EXPECT_EQ(modern.state().counted.load(), expected) << "downstream modern=" << downstream_modern;
+        EXPECT_EQ(legacy.state().counted.load(), expected) << "downstream modern=" << downstream_modern;
+    }
+}
+
+TEST(InputRequired, UpstreamQuestionIsRefusedAndNeverForwarded) {
+    FixtureOptions modern_only;
+    modern_only.legacy = false;
+    HttpFixture modern(modern_only);
+    FixtureOptions legacy_only;
+    legacy_only.modern = false;
+    HttpFixture legacy(legacy_only);
+    GatewayRunner runner(test_config({{"mod", http_upstream(modern.url(), "modern")},
+                                      {"leg", http_upstream(legacy.url(), "legacy")}}));
+    for (const bool downstream_modern : {true, false}) {
+        std::atomic<int> asked{0};
+        auto client = std::make_unique<mcp::Client>(mcp::Endpoint::http(runner.url()),
+                                                    client_options(downstream_modern));
+        client->on_elicitation(
+            [&asked](const mcp::ElicitRequestParams&) -> mcp::Task<mcp::ElicitResult> {
+                asked.fetch_add(1);
+                co_return mcp::ElicitResult{};
+            });
+        client->on_roots_list([&asked](const nlohmann::json&) -> mcp::Task<mcp::ListRootsResult> {
+            asked.fetch_add(1);
+            co_return mcp::ListRootsResult{};
+        });
+        client->on_sampling(
+            [&asked](const mcp::CreateMessageRequestParams&) -> mcp::Task<mcp::CreateMessageResult> {
+                asked.fetch_add(1);
+                co_return mcp::CreateMessageResult{};
+            });
+        client->sync().connect("junction-test", "1.0");
+        for (const char* upstream : {"mod", "leg"}) {
+            for (const char* kind : {"elicit", "sample", "roots"}) {
+                const auto outcome =
+                    call_tool(*client, std::string(upstream) + "__ask", {{"kind", kind}});
+                EXPECT_TRUE(outcome.is_error || outcome.threw)
+                    << upstream << " " << kind << " downstream modern=" << downstream_modern << ": "
+                    << outcome.text;
+                EXPECT_NE(outcome.text, "answered");
+            }
+        }
+        EXPECT_EQ(asked.load(), 0) << "a question reached the downstream client";
+        if (downstream_modern) {
+            nlohmann::json params = {{"name", "mod__echo"},
+                                     {"arguments", {{"text", "x"}}},
+                                     {"requestState", "not-parked"},
+                                     {"inputResponses", nlohmann::json::object()}};
+            try {
+                (void)client->sync().send_request("tools/call", params);
+                ADD_FAILURE() << "a retry naming an unparked request state was accepted";
+            } catch (const mcp::McpError& error) {
+                EXPECT_EQ(error.code(), -32602) << error.message();
+            }
+        }
+    }
+}
+
+TEST(PromptsAndResources, ForwardedAndMapped) {
+    HttpFixture upstream;
+    GatewayRunner runner(test_config({{"web", http_upstream(upstream.url(), "modern")}}));
+    const std::string readme = "mcpj://web/fixture%3A%2F%2Fdoc%2Freadme";
+    for (const bool modern : {true, false}) {
+        auto client = connect_client(runner.url(), modern);
+        const auto prompts = client->sync().list_prompts();
+        std::set<std::string> prompt_names;
+        for (const auto& prompt : prompts.prompts) {
+            prompt_names.insert(prompt.name);
+        }
+        EXPECT_EQ(prompt_names, (std::set<std::string>{"web__greet", "web__broken"}));
+        const auto greeting = client->sync().get_prompt("web__greet", {{"name", "Ada"}});
+        ASSERT_EQ(greeting.messages.size(), 1U);
+        EXPECT_EQ(nlohmann::json(greeting.messages[0].content).value("text", ""), "Hello, Ada");
+        try {
+            (void)client->sync().get_prompt("web__broken");
+            ADD_FAILURE() << "the broken prompt succeeded";
+        } catch (const mcp::McpError& error) {
+            EXPECT_EQ(error.code(), -32603);
+        }
+
+        const auto resources = client->sync().list_resources();
+        std::set<std::string> uris;
+        for (const auto& resource : resources.resources) {
+            uris.insert(resource.uri);
+        }
+        EXPECT_TRUE(uris.contains(readme));
+        EXPECT_TRUE(uris.contains("mcpj://web/fixture%3A%2F%2Fdoc%2Fparts"));
+        const auto read = client->sync().read_resource(readme);
+        ASSERT_EQ(read.contents.size(), 1U);
+        const nlohmann::json first = read.contents[0];
+        EXPECT_EQ(first.value("uri", ""), readme);
+        EXPECT_EQ(first.value("text", ""), "readme text");
+        const auto parts = client->sync().read_resource("mcpj://web/fixture%3A%2F%2Fdoc%2Fparts");
+        ASSERT_EQ(parts.contents.size(), 2U);
+        EXPECT_EQ(nlohmann::json(parts.contents[0]).value("uri", ""),
+                  "mcpj://web/fixture%3A%2F%2Fdoc%2Fparts%231");
+        EXPECT_EQ(nlohmann::json(parts.contents[1]).value("uri", ""),
+                  "mcpj://web/fixture%3A%2F%2Fdoc%2Fparts%232");
+        try {
+            (void)client->sync().read_resource("mcpj://web/fixture%3A%2F%2Fdoc%2Fbroken");
+            ADD_FAILURE() << "the broken resource succeeded";
+        } catch (const mcp::McpError& error) {
+            EXPECT_EQ(error.code(), -32603);
+        }
+        try {
+            (void)client->sync().read_resource("mcpj://web/missing");
+            ADD_FAILURE() << "an unknown resource was read";
+        } catch (const mcp::McpError& error) {
+            EXPECT_EQ(error.code(), modern ? -32602 : -32002);
+            ASSERT_TRUE(error.data());
+            EXPECT_EQ(error.data()->value("uri", ""), "mcpj://web/missing");
+        }
+    }
+}
+
+}  // namespace
+}  // namespace junction::test

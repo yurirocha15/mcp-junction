@@ -1,0 +1,21 @@
+{
+  "listen": {
+    "host": "127.0.0.1",
+    "port": 8080
+  },
+  "admin": {
+    "host": "127.0.0.1",
+    "port": 9090
+  },
+  "log_level": "info",
+  "upstreams": {
+    "files": {
+      "command": ["npx", "-y", "@modelcontextprotocol/server-filesystem@2.4.1", "/srv/shared"],
+      "stderr": "log"
+    },
+    "search": {
+      "url": "http://127.0.0.1:8001/mcp",
+      "required": false
+    }
+  }
+}

@@ -1,0 +1,8 @@
+#pragma once
+
+namespace junction {
+
+/// The gateway's version, from the project version in CMakeLists.txt.
+inline constexpr const char* g_VERSION = "@PROJECT_VERSION@";
+
+}  // namespace junction
