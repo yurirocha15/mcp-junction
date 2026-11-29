@@ -18,8 +18,9 @@ on one Streamable HTTP endpoint. It is built on the
 - Serves clients over plain HTTP or HTTPS, with optional client certificates, and can require a
   bearer token from a list of configured tokens. With `--stdio` it serves one client over
   standard input and output instead, for clients that launch their servers.
-- Prefixes every tool and prompt name with the server's id (`files__read_file`), and maps
-  resource URIs to `mcpj://<server>/<encoded URI>`, so names from different servers never clash.
+- Prefixes every tool and prompt name with the server's id (`files__read_file`), and every
+  resource URI and URI template with `mcpj:<server>:` (`mcpj:files:file:///notes.txt`), so
+  names from different servers never clash.
 - Refuses a call it cannot take at once instead of queueing it. It limits how many calls run at
   once in total and per server, and how large an answer may be. At start it refuses a
   configuration whose limits could exceed its memory budget.
@@ -39,7 +40,7 @@ willing to show to your clients' models.
 
 Progress notifications, OAuth for clients and servers, and live catalogs. A server's own requests
 to the client (elicitation, sampling, roots) get an error and are never passed on. Resource
-templates, subscriptions and the servers' log notifications are not passed on either.
+subscriptions and the servers' log notifications are not passed on either.
 
 The gateway listens on a loopback address unless the configuration sets another one with both
 TLS and client tokens, or with `insecure_bind`.

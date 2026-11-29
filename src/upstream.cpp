@@ -339,6 +339,15 @@ mcp::Task<Catalog> Upstream::open_session(std::shared_ptr<Session> session, bool
         if (has_resources) {
             co_await walk_list(client, "resources/list", "resources", builder.get(),
                                &CatalogBuilder::add_resource, max_pages);
+            // A server that lists resources need not serve templates.
+            try {
+                co_await walk_list(client, "resources/templates/list", "resourceTemplates",
+                                   builder.get(), &CatalogBuilder::add_resource_template, max_pages);
+            } catch (const mcp::McpError& error) {
+                if (error.code() != mcp::constants::jsonrpc::g_METHOD_NOT_FOUND) {
+                    throw;
+                }
+            }
         }
         Catalog catalog = std::move(*builder).finish();
         if (closing_) {

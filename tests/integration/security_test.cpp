@@ -306,7 +306,7 @@ TEST(ResourceUri, UnmappedUriIsRefused) {
     for (const std::string uri :
          {encode_resource_uri("web", "fixture://doc/secret"), std::string("file:///etc/passwd"),
           std::string("fixture://doc/readme"), encode_resource_uri("other", "fixture://doc/readme"),
-          std::string("mcpj://web/fixture%3a%2f%2fdoc%2freadme")}) {
+          std::string("mcpj:web:fixture://doc/readme#x"), std::string("mcpj:web:fixture://doc/")}) {
         try {
             (void)client->sync().read_resource(uri);
             ADD_FAILURE() << uri << " was read";

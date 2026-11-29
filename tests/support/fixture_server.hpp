@@ -55,7 +55,8 @@ struct FixtureState {
 ///   `log`, `sentinel`, `structured`, `annotated` {region, text} (with an `x-mcp-header`
 ///   annotation on `region`), `notify_changed`, `say_env` {name}, and `t0`... when asked;
 /// - prompts `greet` {name} and `broken`, and completions for `greet`'s `name` argument;
-/// - resources `fixture://doc/readme`, `fixture://doc/parts` and `fixture://doc/broken`.
+/// - resources `fixture://doc/readme`, `fixture://doc/parts` and `fixture://doc/broken`, and the
+///   template `fixture://item/{id}`, with completions for `id`.
 void add_fixture_features(mcp::Server& server, std::shared_ptr<FixtureState> state,
                           const FixtureOptions& options);
 

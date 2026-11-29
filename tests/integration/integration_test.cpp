@@ -353,7 +353,7 @@ TEST(InputRequired, UpstreamQuestionIsRefusedAndNeverForwarded) {
 TEST(PromptsAndResources, ForwardedAndMapped) {
     HttpFixture upstream;
     GatewayRunner runner(test_config({{"web", http_upstream(upstream.url(), "modern")}}));
-    const std::string readme = "mcpj://web/fixture%3A%2F%2Fdoc%2Freadme";
+    const std::string readme = "mcpj:web:fixture://doc/readme";
     for (const bool modern : {true, false}) {
         auto client = connect_client(runner.url(), modern);
         const auto prompts = client->sync().list_prompts();
@@ -378,32 +378,115 @@ TEST(PromptsAndResources, ForwardedAndMapped) {
             uris.insert(resource.uri);
         }
         EXPECT_TRUE(uris.contains(readme));
-        EXPECT_TRUE(uris.contains("mcpj://web/fixture%3A%2F%2Fdoc%2Fparts"));
+        EXPECT_TRUE(uris.contains("mcpj:web:fixture://doc/parts"));
         const auto read = client->sync().read_resource(readme);
         ASSERT_EQ(read.contents.size(), 1U);
         const nlohmann::json first = read.contents[0];
         EXPECT_EQ(first.value("uri", ""), readme);
         EXPECT_EQ(first.value("text", ""), "readme text");
-        const auto parts = client->sync().read_resource("mcpj://web/fixture%3A%2F%2Fdoc%2Fparts");
+        const auto parts = client->sync().read_resource("mcpj:web:fixture://doc/parts");
         ASSERT_EQ(parts.contents.size(), 2U);
-        EXPECT_EQ(nlohmann::json(parts.contents[0]).value("uri", ""),
-                  "mcpj://web/fixture%3A%2F%2Fdoc%2Fparts%231");
-        EXPECT_EQ(nlohmann::json(parts.contents[1]).value("uri", ""),
-                  "mcpj://web/fixture%3A%2F%2Fdoc%2Fparts%232");
+        EXPECT_EQ(nlohmann::json(parts.contents[0]).value("uri", ""), "mcpj:web:fixture://doc/parts#1");
+        EXPECT_EQ(nlohmann::json(parts.contents[1]).value("uri", ""), "mcpj:web:fixture://doc/parts#2");
         try {
-            (void)client->sync().read_resource("mcpj://web/fixture%3A%2F%2Fdoc%2Fbroken");
+            (void)client->sync().read_resource("mcpj:web:fixture://doc/broken");
             ADD_FAILURE() << "the broken resource succeeded";
         } catch (const mcp::McpError& error) {
             EXPECT_EQ(error.code(), -32603);
         }
         try {
-            (void)client->sync().read_resource("mcpj://web/missing");
+            (void)client->sync().read_resource("mcpj:web:missing");
             ADD_FAILURE() << "an unknown resource was read";
         } catch (const mcp::McpError& error) {
             EXPECT_EQ(error.code(), modern ? -32602 : -32002);
             ASSERT_TRUE(error.data());
-            EXPECT_EQ(error.data()->value("uri", ""), "mcpj://web/missing");
+            EXPECT_EQ(error.data()->value("uri", ""), "mcpj:web:missing");
         }
+    }
+}
+
+TEST(ResourceTemplates, ListedReadAndCompletedInEveryEraPair) {
+    HttpFixture upstream;
+    GatewayRunner runner(test_config({{"mod", http_upstream(upstream.url(), "modern")},
+                                      {"leg", http_upstream(upstream.url(), "legacy")}}));
+    for (const bool modern : {true, false}) {
+        SCOPED_TRACE(modern ? "modern client" : "legacy client");
+        auto client = connect_client(runner.url(), modern);
+        std::set<std::string> listed;
+        for (const auto& item : client->sync().list_resource_templates().resourceTemplates) {
+            listed.insert(item.uriTemplate);
+        }
+        EXPECT_EQ(listed, (std::set<std::string>{"mcpj:leg:fixture://item/{id}",
+                                                 "mcpj:mod:fixture://item/{id}"}));
+        for (const std::string id : {"mod", "leg"}) {
+            SCOPED_TRACE(id);
+            const std::string uri = "mcpj:" + id + ":fixture://item/42";
+            const auto read = client->sync().read_resource(uri);
+            ASSERT_EQ(read.contents.size(), 1U);
+            const nlohmann::json content = read.contents[0];
+            EXPECT_EQ(content.value("uri", ""), uri);
+            EXPECT_EQ(content.value("text", ""), "item 42");
+
+            mcp::CompleteParams params;
+            params.ref =
+                mcp::ResourceTemplateReference{"ref/resource", "mcpj:" + id + ":fixture://item/{id}"};
+            params.argument = {"id", "t"};
+            const auto result = client->sync().complete(params);
+            EXPECT_EQ(result.completion.values, (std::vector<std::string>{"two", "three"}));
+        }
+    }
+    EXPECT_EQ(upstream.state().reads.load(), 4U);
+}
+
+TEST(ResourceTemplates, BadEntriesAreSkippedAndAServerWithoutTemplatesKeepsItsResources) {
+    const auto serve = [](nlohmann::json templates) {
+        return [templates = std::move(templates)](
+                   const nlohmann::json& message) -> std::optional<ScriptedReply> {
+            const std::string method = message.value("method", std::string());
+            if (method == "server/discover") {
+                return ScriptedUpstream::result(
+                    message, {{"resultType", "complete"},
+                              {"supportedVersions", {"2026-07-28"}},
+                              {"capabilities", {{"resources", nlohmann::json::object()}}},
+                              {"_meta",
+                               {{"io.modelcontextprotocol/serverInfo",
+                                 {{"name", "scripted"}, {"version", "1"}}}}}});
+            }
+            if (method == "resources/list") {
+                return ScriptedUpstream::result(message,
+                                                {{"resources", {{{"uri", "s://a"}, {"name", "a"}}}}});
+            }
+            if (method == "resources/templates/list" && !templates.is_null()) {
+                return ScriptedUpstream::result(message, {{"resourceTemplates", templates}});
+            }
+            return std::nullopt;
+        };
+    };
+    ScriptedUpstream plain(serve(nullptr));
+    ScriptedUpstream mixed(serve({{{"uriTemplate", "s://t/{x}"}, {"name", "t"}},
+                                  {{"name", "no template"}},
+                                  {{"uriTemplate", ""}, {"name", "empty"}},
+                                  {{"uriTemplate", "s://t/{x}"}, {"name", "again"}}}));
+    GatewayRunner runner(
+        test_config({{"plain", http_upstream(plain.url(), "modern", {{"clients", 1}})},
+                     {"mixed", http_upstream(mixed.url(), "modern", {{"clients", 1}})}}));
+    EXPECT_EQ(plain.requests("resources/templates/list"), 1U);
+    auto client = connect_client(runner.url(), true);
+    std::set<std::string> uris;
+    for (const auto& resource : client->sync().list_resources().resources) {
+        uris.insert(resource.uri);
+    }
+    EXPECT_EQ(uris, (std::set<std::string>{"mcpj:mixed:s://a", "mcpj:plain:s://a"}));
+    std::set<std::string> templates;
+    for (const auto& item : client->sync().list_resource_templates().resourceTemplates) {
+        templates.insert(item.uriTemplate);
+    }
+    EXPECT_EQ(templates, std::set<std::string>{"mcpj:mixed:s://t/{x}"});
+    const auto text = metrics_text(runner);
+    EXPECT_EQ(metric_value(text, "junction_catalog_excluded_total{upstream=\"mixed\"}"), 3.0) << text;
+    EXPECT_EQ(metric_value(text, "junction_catalog_excluded_total{upstream=\"plain\"}"), 0.0) << text;
+    for (const char* reason : {"malformed entry", "empty URI template", "listed twice"}) {
+        EXPECT_TRUE(runner.logged(reason)) << reason;
     }
 }
 
@@ -476,11 +559,17 @@ TEST(Completion, ForwardsPromptCompletionsWithTheUpstreamName) {
         quiet.ref = mcp::PromptReference{"ref/prompt", "quiet__greet"};
         quiet.argument = {"name", "al"};
         EXPECT_TRUE(client->sync().complete(quiet).completion.values.empty());
-        // A resource template reference names nothing the gateway lists.
+        // A resource template the gateway does not list fails as an unknown prompt does.
         mcp::CompleteParams resource;
-        resource.ref = mcp::ResourceTemplateReference{"ref/resource", "mcpj://mod/x"};
-        resource.argument = {"path", "a"};
-        EXPECT_TRUE(client->sync().complete(resource).completion.values.empty());
+        resource.ref = mcp::ResourceTemplateReference{"ref/resource", "mcpj:mod:fixture://doc/{x}"};
+        resource.argument = {"x", "a"};
+        try {
+            (void)client->sync().complete(resource);
+            ADD_FAILURE() << "an unknown resource template completed";
+        } catch (const mcp::McpError& error) {
+            EXPECT_NE(error.message().find("Unknown resource template"), std::string::npos)
+                << error.message();
+        }
         // A prompt the gateway does not list fails; the SDK answers a completion handler's
         // exception with -32603.
         mcp::CompleteParams unknown;

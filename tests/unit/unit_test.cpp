@@ -89,26 +89,23 @@ TEST(NameCodec, RoundTripsAndRejectsOverLongResult) {
 }
 
 TEST(UriCodec, RoundTripsAndRefusesUnmappedUri) {
-    const std::vector<std::string> originals = {
-        "file:///etc/hosts",    "https://example.com/a b?c=d&e#f",
-        "db://x/%2F/../y",      std::string("\0\x01\xff", 3),
-        "unreserved-._~AZaz09", ""};
+    const std::vector<std::string> originals = {"file:///etc/hosts", "https://example.com/a b?c=d&e#f",
+                                                "db://x/%2F/../y",   std::string("\0\x01\xff", 3),
+                                                "file:///{+path}",   "a:b:c"};
     for (const auto& original : originals) {
         const auto uri = encode_resource_uri("files", original);
-        EXPECT_EQ(uri.rfind("mcpj://files/", 0), 0U) << uri;
+        EXPECT_EQ(uri, "mcpj:files:" + original);
         const auto decoded = decode_resource_uri(uri);
         ASSERT_TRUE(decoded) << uri;
         EXPECT_EQ(decoded->upstream, "files");
         EXPECT_EQ(decoded->original, original);
     }
-    EXPECT_EQ(encode_resource_uri("files", "a/b c"), "mcpj://files/a%2Fb%20c");
     EXPECT_FALSE(decode_resource_uri("file:///etc/hosts"));
-    EXPECT_FALSE(decode_resource_uri("mcpj://Files/x"));
-    EXPECT_FALSE(decode_resource_uri("mcpj://files"));
-    EXPECT_FALSE(decode_resource_uri("mcpj://files/a/b"));
-    EXPECT_FALSE(decode_resource_uri("mcpj://files/%2"));
-    EXPECT_FALSE(decode_resource_uri("mcpj://files/%2f"));
-    EXPECT_FALSE(decode_resource_uri("mcpj://files/%41"));
+    EXPECT_FALSE(decode_resource_uri("mcpj:Files:x"));
+    EXPECT_FALSE(decode_resource_uri("mcpj:files"));
+    EXPECT_FALSE(decode_resource_uri("mcpj:files:"));
+    EXPECT_FALSE(decode_resource_uri("mcpj::x"));
+    EXPECT_FALSE(decode_resource_uri("mcpj://files/x"));
 }
 
 TEST(ConfigSchema, ReportsFileAndKeyAndResolvesSecrets) {

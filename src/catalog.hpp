@@ -45,16 +45,24 @@ struct ResourceEntry {
     std::string original_uri;  ///< The upstream's URI for it.
 };
 
+struct ResourceTemplateEntry {
+    mcp::ResourceTemplate resource_template;  ///< As listed by the gateway: with its mapped template.
+    std::string original_template;            ///< The upstream's URI template.
+};
+
 /// What one upstream lists, ready to register.
 struct Catalog {
     std::vector<ToolEntry> tools;
     std::vector<PromptEntry> prompts;
     std::vector<ResourceEntry> resources;
+    std::vector<ResourceTemplateEntry> templates;
     std::size_t excluded = 0;  ///< Entries left out.
     std::size_t trimmed = 0;   ///< Descriptions cut to the limit.
     std::size_t bytes = 0;     ///< Size of the pages read.
 
-    [[nodiscard]] std::size_t items() const { return tools.size() + prompts.size() + resources.size(); }
+    [[nodiscard]] std::size_t items() const {
+        return tools.size() + prompts.size() + resources.size() + templates.size();
+    }
 
     /// The listed names and URIs, sorted, to tell whether two reads listed the same entries.
     [[nodiscard]] std::vector<std::string> fingerprint() const;
@@ -73,6 +81,7 @@ class CatalogBuilder {
     void add_tool(const nlohmann::json& entry);
     void add_prompt(const nlohmann::json& entry);
     void add_resource(const nlohmann::json& entry);
+    void add_resource_template(const nlohmann::json& entry);
 
     /// Counts a tool the SDK client left out of the page it returned.
     void count_excluded() { ++catalog_.excluded; }

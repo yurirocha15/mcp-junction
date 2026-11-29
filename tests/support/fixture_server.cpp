@@ -206,12 +206,20 @@ void add_fixture_features(mcp::Server& server, std::shared_ptr<FixtureState> sta
                 state->completions.fetch_add(1);
                 mcp::CompleteResult result;
                 const auto* prompt = std::get_if<mcp::PromptReference>(&params.ref);
+                const auto* item = std::get_if<mcp::ResourceTemplateReference>(&params.ref);
+                std::vector<const char*> candidates;
                 if (prompt != nullptr && prompt->name == "greet" && params.argument.name == "name") {
-                    for (const char* name : {"albert", "alice", "bob"}) {
-                        if (std::string_view(name).rfind(params.argument.value, 0) == 0) {
-                            result.completion.values.emplace_back(name);
-                        }
+                    candidates = {"albert", "alice", "bob"};
+                } else if (item != nullptr && item->uri == "fixture://item/{id}" &&
+                           params.argument.name == "id") {
+                    candidates = {"one", "two", "three"};
+                }
+                for (const char* candidate : candidates) {
+                    if (std::string_view(candidate).rfind(params.argument.value, 0) == 0) {
+                        result.completion.values.emplace_back(candidate);
                     }
+                }
+                if (!candidates.empty()) {
                     result.completion.total =
                         static_cast<std::int64_t>(result.completion.values.size());
                 }
@@ -268,6 +276,19 @@ void add_fixture_features(mcp::Server& server, std::shared_ptr<FixtureState> sta
             [](mcp::Context&, nlohmann::json) -> mcp::Task<nlohmann::json> {
                 throw std::runtime_error("the broken resource failed");
                 co_return nlohmann::json::object();
+            });
+        nlohmann::json item = {
+            {"uriTemplate", "fixture://item/{id}"}, {"name", "item"}, {"mimeType", "text/plain"}};
+        server.add_resource_template<nlohmann::json, nlohmann::json>(
+            item.get<mcp::ResourceTemplate>(),
+            [state](mcp::Context&, nlohmann::json params) -> mcp::Task<nlohmann::json> {
+                state->reads.fetch_add(1);
+                const std::string uri = params.value("uri", std::string());
+                nlohmann::json contents = nlohmann::json::array();
+                contents.push_back(
+                    {{"uri", uri},
+                     {"text", "item " + uri.substr(std::string("fixture://item/").size())}});
+                co_return nlohmann::json{{"contents", std::move(contents)}};
             });
     }
 }

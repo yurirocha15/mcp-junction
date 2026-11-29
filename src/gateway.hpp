@@ -140,6 +140,13 @@ class Gateway {
                                              const mcp::Context& context, nlohmann::json params);
     mcp::Task<nlohmann::json> forward_resource(std::shared_ptr<const Route> route,
                                                const mcp::Context& context, nlohmann::json params);
+    /// The route of a read of the URI in @p params, which a client expanded from the template of
+    /// @p route; null when the URI does not name a resource of the template's upstream.
+    static std::shared_ptr<const Route> template_read_route(const Route& route,
+                                                            const nlohmann::json& params);
+    /// Reads the resource whose URI a client expanded from the template of @p route.
+    mcp::Task<nlohmann::json> forward_template_read(std::shared_ptr<const Route> route,
+                                                    const mcp::Context& context, nlohmann::json params);
     mcp::Task<mcp::CompleteResult> complete(const mcp::CompleteParams& params);
 
     /// Starts watching @p context while its call is upstream; see sweep_cancelled().
@@ -185,6 +192,8 @@ class Gateway {
     mutable std::mutex state_mutex_;
     /// The prompts each listed prompt name forwards to, for completion requests.
     std::unordered_map<std::string, std::shared_ptr<const Route>> prompt_routes_;
+    /// The template each listed resource template forwards to, for completion requests.
+    std::unordered_map<std::string, std::shared_ptr<const Route>> template_routes_;
     std::optional<mcp::Executor> executor_;
     std::mutex watch_mutex_;
     std::unordered_map<std::uint64_t, Watched> watched_;

@@ -96,8 +96,10 @@ The gateway refuses a configuration whose in-flight calls could exceed the memor
 ## `upstreams`
 
 Each key is a server id: 1 to 32 characters from `a-z`, `0-9` and `-`. The id prefixes the
-server's tool and prompt names (`<id>__<name>`) and its resource URIs
-(`mcpj://<id>/<percent-encoded URI>`). An entry has either `command` or `url`.
+server's tool and prompt names (`<id>__<name>`), and its resource URIs and URI templates
+(`mcpj:<id>:<URI>`). A client reads a resource of a listed template at the URI it expands from
+it, and the server gets the URI its own template expands to. An entry has either `command` or
+`url`.
 
 | Key | Default | Meaning |
 |---|---|---|

@@ -20,6 +20,9 @@ std::vector<std::string> Catalog::fingerprint() const {
     for (const auto& entry : resources) {
         names.push_back("resource:" + entry.resource.uri);
     }
+    for (const auto& entry : templates) {
+        names.push_back("template:" + entry.resource_template.uriTemplate);
+    }
     std::sort(names.begin(), names.end());
     return names;
 }
@@ -90,7 +93,9 @@ bool CatalogBuilder::admit_entry(const nlohmann::json& entry, std::string_view k
         return false;
     }
     if (entry.dump().size() > limits_.max_entry_bytes) {
-        const auto name = entry.find(kind == "resource" ? "uri" : "name");
+        const auto name = entry.find(kind == "resource"            ? "uri"
+                                     : kind == "resource template" ? "uriTemplate"
+                                                                   : "name");
         skip(kind, name != entry.end() && name->is_string() ? name->get_ref<const std::string&>() : "",
              "larger than limits.max_entry_bytes");
         return false;
@@ -186,6 +191,35 @@ void CatalogBuilder::add_resource(const nlohmann::json& entry) {
     resource_entry.resource.uri = std::move(listed);
     trim(resource_entry.resource.description);
     catalog_.resources.push_back(std::move(resource_entry));
+}
+
+void CatalogBuilder::add_resource_template(const nlohmann::json& entry) {
+    if (!admit_entry(entry, "resource template")) {
+        return;
+    }
+    ResourceTemplateEntry template_entry;
+    try {
+        template_entry.resource_template = entry.get<mcp::ResourceTemplate>();
+    } catch (const std::exception&) {
+        skip("resource template", "", "malformed entry");
+        return;
+    }
+    auto& listed_template = template_entry.resource_template;
+    if (listed_template.uriTemplate.empty()) {
+        skip("resource template", "", "empty URI template");
+        return;
+    }
+    std::string listed = encode_resource_uri(upstream_, listed_template.uriTemplate);
+    if (listed_.contains("template:" + listed)) {
+        skip("resource template", listed_template.uriTemplate, "listed twice");
+        return;
+    }
+    count_item();
+    listed_.insert("template:" + listed);
+    template_entry.original_template = std::move(listed_template.uriTemplate);
+    listed_template.uriTemplate = std::move(listed);
+    trim(listed_template.description);
+    catalog_.templates.push_back(std::move(template_entry));
 }
 
 }  // namespace junction

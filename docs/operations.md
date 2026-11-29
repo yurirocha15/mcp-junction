@@ -46,8 +46,8 @@ A launched server that sends a message larger than the limit is stopped and star
 its calls in progress fail as `upstream unavailable`.
 
 Results pass through as the server sent them, except that the gateway removes the fields that
-describe the server itself (`serverInfo` in `_meta`, `resultType`, `cacheScope`, `ttlMs`), maps
-resource URIs to `mcpj://` URIs and replaces configured secrets with `[redacted]`. Lists and
+describe the server itself (`serverInfo` in `_meta`, `resultType`, `cacheScope`, `ttlMs`), puts
+`mcpj:<id>:` before resource URIs and replaces configured secrets with `[redacted]`. Lists and
 `resources/read` results tell clients not to cache them.
 
 ## Cancellation and completion
@@ -56,10 +56,9 @@ A client cancels a call with `notifications/cancelled`, or, in revision 2026-07-
 the call's response stream. The gateway checks the calls in progress every 25 milliseconds,
 cancels a cancelled one at its server, and counts it with the outcome `cancelled`.
 
-`completion/complete` for a listed prompt goes to the server that serves it, under the server's
-own prompt name. A server that does not declare completions gets no request, and the answer
-lists no values. A reference to a resource template lists no values either, since the gateway
-serves no templates.
+`completion/complete` for a listed prompt or resource template goes to the server that serves
+it, under the server's own prompt name or URI template. A server that does not declare
+completions gets no request, and the answer lists no values.
 
 ## Admin endpoint
 

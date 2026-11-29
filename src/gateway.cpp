@@ -7,6 +7,7 @@
 #include "sanitize.hpp"
 #include "tls.hpp"
 #include "upstream.hpp"
+#include "uri_codec.hpp"
 
 #include <junction/version.hpp>
 
@@ -101,7 +102,8 @@ mcp::CompleteResult no_completions() { return {}; }
 /// What a registered handler forwards to.
 struct Gateway::Route {
     std::shared_ptr<Upstream> upstream;
-    /// The upstream's name for the tool or prompt, or its URI for the resource.
+    /// The upstream's name for the tool or prompt, its URI for the resource, or its URI template
+    /// for the resource template.
     std::string original;
     /// What the gateway lists.
     std::string listed;
@@ -586,11 +588,31 @@ void Gateway::register_catalog(const std::shared_ptr<Upstream>& upstream, Catalo
             refuse("resource", entry.resource.uri, error);
         }
     }
+    for (auto& entry : catalog.templates) {
+        auto route = std::make_shared<const Route>(
+            Route{upstream, std::move(entry.original_template), entry.resource_template.uriTemplate});
+        try {
+            server_.add_resource_template<nlohmann::json, nlohmann::json>(
+                entry.resource_template,
+                [this, route](mcp::Context& context,
+                              nlohmann::json params) -> mcp::Task<nlohmann::json> {
+                    return forward_template_read(route, context, std::move(params));
+                });
+            {
+                std::scoped_lock lock(state_mutex_);
+                template_routes_[route->listed] = route;
+            }
+            ++registered;
+        } catch (const std::exception& error) {
+            refuse("resource template", entry.resource_template.uriTemplate, error);
+        }
+    }
     upstream_metrics.catalog_items = registered;
     logger_->info("upstream_ready", {{"upstream", upstream->id()},
                                      {"tools", catalog.tools.size()},
                                      {"prompts", catalog.prompts.size()},
                                      {"resources", catalog.resources.size()},
+                                     {"resource_templates", catalog.templates.size()},
                                      {"registered", registered},
                                      {"excluded", upstream_metrics.catalog_excluded.load()}});
 }
@@ -779,29 +801,54 @@ mcp::Task<nlohmann::json> Gateway::forward_resource(std::shared_ptr<const Route>
     co_return std::move(forwarded.result);
 }
 
+std::shared_ptr<const Gateway::Route> Gateway::template_read_route(const Route& route,
+                                                                   const nlohmann::json& params) {
+    const auto uri = params.find("uri");
+    if (uri == params.end() || !uri->is_string()) {
+        return nullptr;
+    }
+    auto decoded = decode_resource_uri(uri->get_ref<const std::string&>());
+    // The SDK matched the URI to the template, so it holds the template's prefix.
+    if (!decoded || decoded->upstream != route.upstream->id()) {
+        return nullptr;
+    }
+    return std::make_shared<const Route>(
+        Route{route.upstream, std::move(decoded->original), uri->get<std::string>()});
+}
+
+mcp::Task<nlohmann::json> Gateway::forward_template_read(std::shared_ptr<const Route> route,
+                                                         const mcp::Context& context,
+                                                         nlohmann::json params) {
+    auto read = template_read_route(*route, params);
+    if (!read) {
+        throw std::runtime_error("the URI names no resource of this template's server");
+    }
+    co_return co_await forward_resource(std::move(read), context, std::move(params));
+}
+
 mcp::Task<mcp::CompleteResult> Gateway::complete(const mcp::CompleteParams& params) {
-    // Prompts are the only references the gateway lists; a resource template reference names
-    // nothing it serves.
     const auto* prompt = std::get_if<mcp::PromptReference>(&params.ref);
-    if (prompt == nullptr) {
+    const auto* resource = std::get_if<mcp::ResourceTemplateReference>(&params.ref);
+    if (prompt == nullptr && resource == nullptr) {
         co_return no_completions();
     }
     std::shared_ptr<const Route> route;
     {
         std::scoped_lock lock(state_mutex_);
-        const auto found = prompt_routes_.find(prompt->name);
-        if (found != prompt_routes_.end()) {
+        const auto& routes = prompt != nullptr ? prompt_routes_ : template_routes_;
+        const auto found = routes.find(prompt != nullptr ? prompt->name : resource->uri);
+        if (found != routes.end()) {
             route = found->second;
         }
     }
     if (!route) {
-        throw std::runtime_error("Unknown prompt");
+        throw std::runtime_error(prompt != nullptr ? "Unknown prompt" : "Unknown resource template");
     }
     if (!route->upstream->completes()) {
         co_return no_completions();
     }
     nlohmann::json upstream_params = params;
-    upstream_params["ref"]["name"] = route->original;
+    upstream_params["ref"][prompt != nullptr ? "name" : "uri"] = route->original;
     upstream_params.erase("_meta");
     Forwarded forwarded =
         co_await forward(route, Method::eCompletion, std::move(upstream_params), nullptr);
