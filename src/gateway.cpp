@@ -137,9 +137,12 @@ Gateway::Gateway(Config config, std::shared_ptr<Logger> logger, EnvLookup env)
       env_(std::move(env)),
       metrics_(std::make_unique<Metrics>(upstream_ids(config_))),
       listen_tls_(make_listen_tls(config_)),
-      tokens_(config_.client_tokens.empty() ? nullptr
-                                            : std::make_unique<TokenTable>(config_.client_tokens)),
+      tokens_(config_.client_tokens.empty()
+                  ? nullptr
+                  : std::make_shared<const TokenTable>(config_.client_tokens)),
       global_limit_(config_.max_inflight_calls),
+      call_timeout_ms_(config_.call_timeout.count()),
+      running_(config_),
       server_(server_info(), server_capabilities()) {
     // The upstream checks the arguments of its own tools; the gateway checks results only for
     // the shape every tool result has.
@@ -179,9 +182,9 @@ void Gateway::run() {
         if (listen_tls_) {
             manager.set_tls(listen_tls_);
         }
-        if (tokens_) {
+        if (!config_.client_tokens.empty()) {
             manager.set_bearer_token_validator([this](std::string_view token) {
-                auto validation = tokens_->check(token);
+                auto validation = tokens()->check(token);
                 if (!validation.accepted) {
                     metrics_->auth_failed();
                 }
@@ -198,9 +201,10 @@ void Gateway::run() {
     options.shutdown_timeout = config_.shutdown_timeout;
     const std::string host = config_.listen_host == "localhost" ? "127.0.0.1" : config_.listen_host;
     if (config_.insecure_bind && !is_loopback_host(host) && !config_.secured()) {
-        logger_->warn("insecure_bind", {{"host", host},
-                                        {"note", tokens_ ? "client tokens travel without TLS"
-                                                         : "clients are not authenticated"}});
+        logger_->warn("insecure_bind",
+                      {{"host", host},
+                       {"note", config_.client_tokens.empty() ? "clients are not authenticated"
+                                                              : "client tokens travel without TLS"}});
     }
     server_.run_http(host, config_.listen_port, options);
 }
@@ -330,6 +334,101 @@ mcp::Task<void> Gateway::wait_for_calls(std::chrono::milliseconds timeout) {
 
 std::uint16_t Gateway::port() const { return server_.bound_port(); }
 
+void Gateway::set_config_file(std::filesystem::path path) { config_file_ = std::move(path); }
+
+std::shared_ptr<const TokenTable> Gateway::tokens() const {
+    std::scoped_lock lock(tokens_mutex_);
+    return tokens_;
+}
+
+ReloadResult Gateway::reload(Config next) {
+    std::scoped_lock reload_lock(reload_mutex_);
+    ReloadResult result;
+    result.changes = compare_configs(running_, next);
+    if (draining_) {
+        result.error = "the gateway is shutting down";
+    } else if (!result.changes.restart.empty()) {
+        result.error = "the file changes settings that take a restart";
+    }
+    metrics_->config_reloaded(result.error.empty());
+    if (!result.error.empty()) {
+        nlohmann::json fields = {{"error", result.error}};
+        if (!result.changes.restart.empty()) {
+            fields["restart_required"] = result.changes.restart;
+        }
+        logger_->warn("config_reload_refused", std::move(fields));
+        return result;
+    }
+    // New secrets are cleaned from the log before anything of the new file is used.
+    logger_->add_secrets(next.secrets);
+    logger_->set_level(parse_log_level(next.log_level));
+    if (next.client_tokens != running_.client_tokens) {
+        auto table = next.client_tokens.empty()
+                         ? nullptr
+                         : std::make_shared<const TokenTable>(next.client_tokens);
+        std::scoped_lock lock(tokens_mutex_);
+        tokens_ = std::move(table);
+    }
+    global_limit_.set_limit(next.max_inflight_calls);
+    call_timeout_ms_.store(next.call_timeout.count(), std::memory_order_relaxed);
+    {
+        std::scoped_lock lock(state_mutex_);
+        for (const auto& upstream : upstreams_) {
+            for (const auto& upstream_config : next.upstreams) {
+                if (upstream_config.id == upstream->id()) {
+                    upstream->limit().set_limit(upstream_config.max_inflight);
+                }
+            }
+        }
+    }
+    running_ = std::move(next);
+    result.applied = true;
+    logger_->info("config_reloaded", {{"changed", result.changes.live}});
+    return result;
+}
+
+ReloadResult Gateway::reload_file(const std::filesystem::path& path) {
+    Config next;
+    try {
+        next = load_config_file(path, env_);
+    } catch (const std::exception& error) {
+        ReloadResult result;
+        result.error = error.what();
+        metrics_->config_reloaded(false);
+        logger_->warn("config_reload_refused", {{"error", result.error}});
+        return result;
+    }
+    return reload(std::move(next));
+}
+
+mcp::Task<void> Gateway::reload_on_hangup(mcp::Executor executor) {
+    auto signals = std::make_shared<boost::asio::signal_set>(executor.get(), SIGHUP);
+    {
+        // shutdown() sets draining_ before it cancels the wait, so a wait set up after that ends
+        // here instead.
+        std::scoped_lock lock(state_mutex_);
+        if (draining_) {
+            co_return;
+        }
+        hangup_signals_ = signals;
+    }
+    for (;;) {
+        boost::system::error_code error;
+        co_await signals->async_wait(boost::asio::redirect_error(boost::asio::use_awaitable, error));
+        if (error) {
+            co_return;
+        }
+        reload_file(*config_file_);
+    }
+}
+
+void Gateway::cancel_hangup_wait() {
+    std::scoped_lock lock(state_mutex_);
+    if (auto signals = hangup_signals_.lock()) {
+        signals->cancel();
+    }
+}
+
 void Gateway::start_admin(const mcp::Executor& executor) {
     if (!config_.admin_enabled) {
         return;
@@ -359,10 +458,15 @@ void Gateway::start_admin(const mcp::Executor& executor) {
 }
 
 mcp::Task<void> Gateway::start(mcp::Executor executor) {
+    if (config_file_) {
+        boost::asio::co_spawn(executor.get(), reload_on_hangup(executor), boost::asio::detached);
+    }
     auto timer = std::make_shared<boost::asio::steady_timer>(executor.get());
     {
+        // The upstreams start with the in-flight limits of the reloads so far.
+        std::scoped_lock reload_lock(reload_mutex_);
         std::scoped_lock lock(state_mutex_);
-        for (const auto& upstream_config : config_.upstreams) {
+        for (const auto& upstream_config : running_.upstreams) {
             upstreams_.push_back(std::make_shared<Upstream>(upstream_config, config_, executor,
                                                             *logger_, *metrics_, env_));
         }
@@ -496,6 +600,7 @@ mcp::Task<Gateway::Forwarded> Gateway::forward(std::shared_ptr<const Route> rout
     const auto call_id = next_call_id_.fetch_add(1, std::memory_order_relaxed);
     const auto started = std::chrono::steady_clock::now();
     auto& upstream = *route->upstream;
+    const std::chrono::milliseconds timeout(call_timeout_ms_.load(std::memory_order_relaxed));
     Forwarded forwarded;
     bool sent = false;
     std::chrono::nanoseconds upstream_time{0};
@@ -519,6 +624,7 @@ mcp::Task<Gateway::Forwarded> Gateway::forward(std::shared_ptr<const Route> rout
             const auto sent_at = std::chrono::steady_clock::now();
             sent = true;
             mcp::RequestOptions options;
+            options.timeout = timeout;
             std::optional<WatchGuard> watching;
             if (context != nullptr) {
                 options.cancellation.emplace();
@@ -595,7 +701,7 @@ mcp::Task<Gateway::Forwarded> Gateway::forward(std::shared_ptr<const Route> rout
                 break;
             case Outcome::eTimeout:
                 text = std::string(g_TEXT_TIMED_OUT) + ": no answer within " +
-                       std::to_string(config_.call_timeout.count()) + " ms";
+                       std::to_string(timeout.count()) + " ms";
                 forwarded.detail = nullptr;
                 break;
             case Outcome::eBusy:
@@ -786,6 +892,7 @@ mcp::Task<void> Gateway::shutdown() {
             timer->cancel();
         }
     }
+    cancel_hangup_wait();
     // The admin listener's acceptor belongs to the event loop, which run_http() destroys when it
     // returns: it is closed and released here, while the loop still runs.
     if (admin_) {
@@ -826,6 +933,7 @@ void Gateway::close_now() {
         std::scoped_lock lock(state_mutex_);
         upstreams = upstreams_;
     }
+    cancel_hangup_wait();
     if (admin_) {
         admin_->close();
         admin_.reset();

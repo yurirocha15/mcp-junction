@@ -44,6 +44,15 @@ std::optional<double> metric_value(const std::string& text, const std::string& s
     return std::nullopt;
 }
 
+bool connect_fails(const std::string& url, const ClientSetup& setup) {
+    try {
+        (void)connect_client(url, true, setup);
+        return false;
+    } catch (const std::exception&) {
+        return true;
+    }
+}
+
 std::vector<std::string> all_tool_names(mcp::Client& client, std::size_t* pages) {
     std::vector<std::string> names;
     std::optional<std::string> cursor;

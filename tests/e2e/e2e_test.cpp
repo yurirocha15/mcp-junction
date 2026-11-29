@@ -33,12 +33,11 @@ class BinaryGateway {
         config["listen"]["port"] = public_port_;
         config["admin"]["port"] = admin_port_;
         config["log_level"] = "info";
-        const std::string config_path = dir_ + "/gateway.json";
-        std::ofstream(config_path) << config.dump(2);
-        ::chmod(config_path.c_str(), 0600);
+        config_path_ = dir_ + "/gateway.json";
+        rewrite_config(config);
         log_path_ = dir_ + "/gateway.log";
         const std::string binary = JUNCTION_BINARY;
-        std::vector<std::string> args = {binary, "--config", config_path};
+        std::vector<std::string> args = {binary, "--config", config_path_};
         std::vector<char*> argv;
         for (auto& arg : args) {
             argv.push_back(arg.data());
@@ -89,6 +88,15 @@ class BinaryGateway {
     [[nodiscard]] std::uint16_t port() const { return public_port_; }
     [[nodiscard]] std::uint16_t admin_port() const { return admin_port_; }
     [[nodiscard]] pid_t pid() const { return pid_; }
+    /// The configuration in the file, with the ports the gateway listens on.
+    [[nodiscard]] const nlohmann::json& config() const { return config_; }
+
+    /// Writes @p config to the gateway's configuration file, which it reads again on SIGHUP.
+    void rewrite_config(const nlohmann::json& config) {
+        config_ = config;
+        std::ofstream(config_path_) << config.dump(2);
+        ::chmod(config_path_.c_str(), 0600);
+    }
 
     [[nodiscard]] std::string log_text() const {
         std::ifstream in(log_path_);
@@ -146,6 +154,8 @@ class BinaryGateway {
     }
 
     std::string dir_;
+    std::string config_path_;
+    nlohmann::json config_;
     std::string log_path_;
     std::uint16_t public_port_ = 0;
     std::uint16_t admin_port_ = 0;
@@ -391,6 +401,33 @@ TEST(MalformedResults, NeverCrashAndNeverSucceed) {
     EXPECT_EQ(gateway.terminate(std::chrono::seconds(25)), 0);
 }
 #endif
+
+TEST(ConfigReload, SighupRereadsTheFileOfTheRunningBinary) {
+    BinaryGateway gateway(test_config({{"local", stdio_upstream({}, "legacy")}}));
+    auto client = connect_client(gateway.url(), true);
+    const auto reloads = [&gateway](const std::string& result) {
+        return metric_value(http_request(gateway.admin_port(), "GET", "/metrics").body,
+                            "junction_config_reloads_total{result=\"" + result + "\"}")
+            .value_or(-1);
+    };
+    auto next = gateway.config();
+    next["limits"]["call_timeout_ms"] = 250;
+    gateway.rewrite_config(next);
+    ASSERT_EQ(::kill(gateway.pid(), SIGHUP), 0);
+    ASSERT_TRUE(GatewayRunner::wait_for([&] { return reloads("applied") == 1; })) << gateway.log_text();
+    EXPECT_EQ(call_tool(*client, "local__slow", {{"ms", 2000}}).text,
+              "upstream timed out: no answer within 250 ms");
+
+    next["listen"]["port"] = free_port();
+    gateway.rewrite_config(next);
+    ASSERT_EQ(::kill(gateway.pid(), SIGHUP), 0);
+    ASSERT_TRUE(GatewayRunner::wait_for([&] { return reloads("refused") == 1; })) << gateway.log_text();
+    EXPECT_NE(gateway.log_text().find(R"("restart_required":["listen.port"])"), std::string::npos)
+        << gateway.log_text();
+    EXPECT_EQ(call_tool(*client, "local__echo", {{"text", "still"}}).text, "still");
+    client.reset();
+    EXPECT_EQ(gateway.terminate(std::chrono::seconds(25)), 0);
+}
 
 TEST(StdioClients, ServedOverStandardInputAndOutput) {
     HttpFixture upstream;

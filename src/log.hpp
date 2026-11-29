@@ -2,6 +2,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -14,8 +15,9 @@ namespace junction {
 /// Replaces known secret values in text with `[redacted]`.
 class Redactor {
    public:
-    /// Remembers @p secret, and its JSON-escaped form. Values shorter than four characters are
-    /// ignored: replacing them would garble ordinary text without hiding anything.
+    /// Remembers @p secret, and its JSON-escaped form, unless it is already remembered. Values
+    /// shorter than four characters are ignored: replacing them would garble ordinary text
+    /// without hiding anything.
     void add(const std::string& secret);
 
     /// @p text with every remembered secret replaced.
@@ -25,6 +27,8 @@ class Redactor {
     void apply_to(nlohmann::json& value) const;
 
     [[nodiscard]] bool empty() const { return secrets_.empty(); }
+    /// How many texts it replaces: each secret, and its escaped form when that differs.
+    [[nodiscard]] std::size_t size() const { return secrets_.size(); }
 
    private:
     std::vector<std::string> secrets_;
@@ -65,14 +69,27 @@ class Logger {
         log(LogLevel::eError, event, std::move(fields));
     }
 
-    [[nodiscard]] bool enabled(LogLevel level) const { return level >= level_; }
-    [[nodiscard]] const Redactor& redactor() const { return *redactor_; }
+    [[nodiscard]] bool enabled(LogLevel level) const {
+        return level >= level_.load(std::memory_order_relaxed);
+    }
+    void set_level(LogLevel level) { level_.store(level, std::memory_order_relaxed); }
+
+    /// The secrets the logger cleans from what it writes. The reference stays valid for the
+    /// logger's lifetime, even after add_secrets().
+    [[nodiscard]] const Redactor& redactor() const {
+        return *redactor_.load(std::memory_order_acquire);
+    }
+    /// Cleans @p secrets from what is written from now on, as well as the secrets it had.
+    void add_secrets(const std::vector<std::string>& secrets);
 
    private:
-    LogLevel level_;
+    std::atomic<LogLevel> level_;
     Sink sink_;
-    std::shared_ptr<const Redactor> redactor_;
+    /// Every redactor the logger has had, so that a reference redactor() gave stays valid.
+    std::vector<std::shared_ptr<const Redactor>> redactors_;
+    std::atomic<const Redactor*> redactor_;
     std::mutex mutex_;
+    std::mutex redactors_mutex_;
 };
 
 }  // namespace junction

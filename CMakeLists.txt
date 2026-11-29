@@ -128,6 +128,7 @@ add_library(
   src/log.cpp
   src/metrics.cpp
   src/naming.cpp
+  src/reload.cpp
   src/sanitize.cpp
   src/tls.cpp
   src/upstream.cpp

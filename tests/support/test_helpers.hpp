@@ -30,6 +30,9 @@ std::string metrics_text(GatewayRunner& runner);
 /// The value of the sample `name{labels}` in @p text, if it is there.
 std::optional<double> metric_value(const std::string& text, const std::string& sample);
 
+/// Whether connecting a 2026-07-28 client to @p url with @p setup fails.
+bool connect_fails(const std::string& url, const ClientSetup& setup);
+
 /// Every listed tool name, page by page.
 std::vector<std::string> all_tool_names(mcp::Client& client, std::size_t* pages = nullptr);
 

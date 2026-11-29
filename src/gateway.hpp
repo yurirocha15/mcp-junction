@@ -3,6 +3,7 @@
 #include "admission.hpp"
 #include "config.hpp"
 #include "metrics.hpp"
+#include "reload.hpp"
 
 #include <mcp/client/cancellation_token.hpp>
 #include <mcp/core/async.hpp>
@@ -13,6 +14,7 @@
 #include <mcp/transport/tls.hpp>
 #include <mcp/transport/transport.hpp>
 
+#include <boost/asio/signal_set.hpp>
 #include <boost/asio/steady_timer.hpp>
 
 #include <nlohmann/json.hpp>
@@ -20,6 +22,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -68,6 +71,20 @@ class Gateway {
     /// Ends run() or run_stdio() as SIGTERM does; callable from any thread.
     void stop();
 
+    /// Makes run() and run_stdio() pass @p path to reload_file() on each SIGHUP. Call it before
+    /// either; without it the gateway does not handle SIGHUP.
+    void set_config_file(std::filesystem::path path);
+
+    /// Applies @p next, as long as it changes only what a running gateway can take (see
+    /// ConfigChanges::live): the log level, the client tokens, the in-flight limits, the call
+    /// timeout and the memory budget they are checked against. A configuration that changes
+    /// anything else is refused whole, and the gateway keeps the one it has. Calls in flight keep
+    /// the limits and timeout they started with. Callable from any thread.
+    ReloadResult reload(Config next);
+    /// Reads @p path as load_config_file() does, then passes it to reload(). A file that cannot
+    /// be read, or that does not parse or pass the checks, is refused.
+    ReloadResult reload_file(const std::filesystem::path& path);
+
     /// The port of the MCP endpoint while run() serves, else 0.
     [[nodiscard]] std::uint16_t port() const;
     /// The port of the admin listener once it listens, else 0.
@@ -79,6 +96,7 @@ class Gateway {
     [[nodiscard]] nlohmann::json readiness() const;
 
     [[nodiscard]] Metrics& metrics() { return *metrics_; }
+    /// The configuration the gateway started with; reload() leaves it as it is.
     [[nodiscard]] const Config& config() const { return config_; }
 
    private:
@@ -106,6 +124,10 @@ class Gateway {
     mcp::Task<void> shutdown();
     void register_catalog(const std::shared_ptr<Upstream>& upstream, Catalog& catalog);
     void start_admin(const mcp::Executor& executor);
+    /// Reloads config_file_ on each SIGHUP until shutdown() or close_now() cancels the wait.
+    mcp::Task<void> reload_on_hangup(mcp::Executor executor);
+    void cancel_hangup_wait();
+    [[nodiscard]] std::shared_ptr<const TokenTable> tokens() const;
 
     /// Sends @p method to the route's upstream. A call made for a client request passes that
     /// request's @p context, so the client cancelling it cancels the upstream call.
@@ -132,8 +154,18 @@ class Gateway {
     EnvLookup env_;
     std::unique_ptr<Metrics> metrics_;
     std::shared_ptr<const mcp::TlsServerContext> listen_tls_;
-    std::unique_ptr<TokenTable> tokens_;
+    /// The client tokens; null when clients are not authenticated. Guarded by tokens_mutex_.
+    std::shared_ptr<const TokenTable> tokens_;
+    mutable std::mutex tokens_mutex_;
     InFlightLimit global_limit_;
+    std::atomic<std::chrono::milliseconds::rep> call_timeout_ms_;
+    std::optional<std::filesystem::path> config_file_;
+    /// Serializes reloads, and guards running_. Taken before state_mutex_ when both are held.
+    std::mutex reload_mutex_;
+    /// config_ with the values of the reloads applied.
+    Config running_;
+    /// The SIGHUP wait of reload_on_hangup(), which owns it; guarded by state_mutex_.
+    std::weak_ptr<boost::asio::signal_set> hangup_signals_;
     std::vector<std::shared_ptr<Upstream>> upstreams_;
     /// Upstreams whose catalog is registered.
     std::vector<bool> registered_;

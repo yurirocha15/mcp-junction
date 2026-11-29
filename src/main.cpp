@@ -28,7 +28,10 @@ constexpr std::string_view g_USAGE =
     "  --check        read and check FILE, then exit: 0 when it is valid\n"
     "  --stdio        serve one client over standard input and output instead of HTTP\n"
     "  --version      print the version\n"
-    "  --help         print this text\n";
+    "  --help         print this text\n"
+    "\n"
+    "On SIGHUP the gateway reads FILE again and applies the settings that can change\n"
+    "while it serves: log_level, auth.tokens, the in-flight limits and call_timeout_ms.\n";
 
 }  // namespace
 
@@ -88,6 +91,7 @@ int main(int argc, char** argv) {
     auto logger = junction::Logger::to_stderr(junction::parse_log_level(config.log_level), redactor);
     try {
         junction::Gateway gateway(std::move(config), logger);
+        gateway.set_config_file(config_path);
         if (stdio) {
             gateway.run_stdio();
         } else {

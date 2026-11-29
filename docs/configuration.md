@@ -4,6 +4,8 @@ The gateway reads one JSON file, named with `--config`. It must be a regular fil
 user the gateway runs as or by root, that neither its group nor other users may write. An unknown
 key, a value of the wrong type or range, or a missing secret stops the gateway with a message that
 names the file and the key. `mcp-junction --config FILE --check` runs the same checks and exits.
+On SIGHUP the gateway reads the file again; [Reload](operations.md#reload) lists the keys it
+applies while it serves.
 
 [`examples/junction.json`](../examples/junction.json) is a complete file. Every key except
 `upstreams` is optional.

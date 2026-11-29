@@ -57,7 +57,7 @@ endfunction()
 
 junction_add_tests(junction-unit-tests unit 300 unit/unit_test.cpp)
 junction_add_tests(junction-integration-tests integration 300
-                   integration/integration_test.cpp)
+                   integration/integration_test.cpp integration/reload_test.cpp)
 junction_add_tests(junction-security-tests security 300
                    integration/security_test.cpp)
 junction_add_tests(junction-observability-tests observability 300

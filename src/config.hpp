@@ -48,6 +48,8 @@ struct UpstreamTls {
     std::filesystem::path key_file;
     /// The name the server's certificate must hold, when it is not the URL's host.
     std::string server_name;
+
+    bool operator==(const UpstreamTls&) const = default;
 };
 
 /// One upstream MCP server.
@@ -77,6 +79,8 @@ struct UpstreamConfig {
     std::size_t max_inflight = 64;
 
     [[nodiscard]] bool launched() const { return !command.empty(); }
+
+    bool operator==(const UpstreamConfig&) const = default;
 };
 
 /// The certificate the client endpoint serves with, and the authorities of client certificates.
@@ -87,12 +91,16 @@ struct ListenTls {
     std::vector<std::filesystem::path> client_ca_files;
     /// Accept TLS 1.3 only, instead of 1.2 and 1.3.
     bool tls13_only = false;
+
+    bool operator==(const ListenTls&) const = default;
 };
 
 /// A bearer token a client may send, and who it stands for.
 struct ClientToken {
     std::string principal;
     std::string token;
+
+    bool operator==(const ClientToken&) const = default;
 };
 
 /// The whole gateway configuration, after defaults and checks.

@@ -1,5 +1,6 @@
 #include "log.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <ctime>
@@ -55,13 +56,15 @@ void Redactor::add(const std::string& secret) {
     if (secret.size() < g_MIN_SECRET_LENGTH) {
         return;
     }
-    secrets_.push_back(secret);
+    const auto remember = [this](const std::string& text) {
+        if (std::find(secrets_.begin(), secrets_.end(), text) == secrets_.end()) {
+            secrets_.push_back(text);
+        }
+    };
+    remember(secret);
     // The form the value takes inside a JSON string, without the quotes.
     const std::string escaped = nlohmann::json(secret).dump();
-    const std::string inner = escaped.substr(1, escaped.size() - 2);
-    if (inner != secret) {
-        secrets_.push_back(inner);
-    }
+    remember(escaped.substr(1, escaped.size() - 2));
 }
 
 std::string Redactor::apply(std::string text) const {
@@ -117,10 +120,26 @@ LogLevel parse_log_level(std::string_view text) {
 }
 
 Logger::Logger(LogLevel level, Sink sink, std::shared_ptr<const Redactor> redactor)
-    : level_(level), sink_(std::move(sink)), redactor_(std::move(redactor)) {
-    if (!redactor_) {
-        redactor_ = std::make_shared<const Redactor>();
+    : level_(level), sink_(std::move(sink)) {
+    if (!redactor) {
+        redactor = std::make_shared<const Redactor>();
     }
+    redactor_.store(redactor.get(), std::memory_order_release);
+    redactors_.push_back(std::move(redactor));
+}
+
+void Logger::add_secrets(const std::vector<std::string>& secrets) {
+    std::scoped_lock lock(redactors_mutex_);
+    const Redactor& current = redactor();
+    auto next = std::make_shared<Redactor>(current);
+    for (const auto& secret : secrets) {
+        next->add(secret);
+    }
+    if (next->size() == current.size()) {
+        return;
+    }
+    redactor_.store(next.get(), std::memory_order_release);
+    redactors_.push_back(std::move(next));
 }
 
 std::shared_ptr<Logger> Logger::to_stderr(LogLevel level, std::shared_ptr<const Redactor> redactor) {
@@ -144,7 +163,7 @@ void Logger::log(LogLevel level, std::string_view event, nlohmann::json fields) 
         }
     }
     std::string text =
-        redactor_->apply(line.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+        redactor().apply(line.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
     std::scoped_lock lock(mutex_);
     sink_(text);
 }

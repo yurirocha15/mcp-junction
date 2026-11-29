@@ -37,9 +37,9 @@ willing to show to your clients' models.
 
 ## Not supported yet
 
-Progress notifications, configuration reload, OAuth for clients and servers, and live catalogs. A
-server's own requests to the client (elicitation, sampling, roots) get an error and are never passed
-on. Resource templates, subscriptions and the servers' log notifications are not passed on either.
+Progress notifications, OAuth for clients and servers, and live catalogs. A server's own requests
+to the client (elicitation, sampling, roots) get an error and are never passed on. Resource
+templates, subscriptions and the servers' log notifications are not passed on either.
 
 The gateway listens on a loopback address unless the configuration sets another one with both
 TLS and client tokens, or with `insecure_bind`.

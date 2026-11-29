@@ -320,16 +320,6 @@ TEST(ResourceUri, UnmappedUriIsRefused) {
     EXPECT_EQ(upstream.state().reads.load(), reads_before + 1);
 }
 
-/// Whether connecting to @p url with @p setup fails.
-bool connect_fails(const std::string& url, const ClientSetup& setup) {
-    try {
-        (void)connect_client(url, true, setup);
-        return false;
-    } catch (const std::exception&) {
-        return true;
-    }
-}
-
 TEST(ListenTls, ClientsReachTheGatewayOverTlsOnly) {
     const auto pki = make_test_pki(test_dir() + "/pki-listen");
     HttpFixture upstream;

@@ -87,6 +87,7 @@ The endpoint answers `GET` and `HEAD` only.
 | `junction_dropped_notifications_total` | `kind` | Server notifications the gateway does not pass on: `log`, `resource_updated`, `progress`. |
 | `junction_rejected_calls_total` | `reason` | Calls the gateway refused or failed itself: `busy`, `too_large`, `shutting_down`. |
 | `junction_auth_failures_total` | | Client requests refused for a bearer token that is not one of `auth.tokens`. |
+| `junction_config_reloads_total` | `result` | Configuration files read on SIGHUP, by whether the gateway `applied` or `refused` them. |
 
 ## Logs
 
@@ -96,6 +97,22 @@ fields. Each forwarded call logs a `call` event with `request_id`, `upstream`, `
 `warn` when the call failed. Other events name
 what happened to a server, such as `upstream_ready`, `upstream_restarted`,
 `upstream_circuit_opened` or `upstream_rebuild_scheduled`.
+
+## Reload
+
+On SIGHUP the gateway reads its configuration file again, with the checks it runs at start, and
+applies these keys at once: `log_level`, `auth.tokens`, `limits.max_inflight_calls`,
+`limits.max_inflight_per_upstream`, each server's `max_inflight` and `limits.call_timeout_ms`.
+`limits.memory_budget_bytes` and `limits.amplification` are checked against the new limits. Calls
+in progress keep the limits and the timeout they started with. A token taken out of `auth.tokens`
+is refused from the next request on, on connections and sessions opened with it too.
+
+A file that fails a check, or that changes any other key, is refused whole: the gateway keeps the
+configuration it has and logs `config_reload_refused` with the error and, for keys that take a
+restart, `restart_required`. Turning client authentication on or off, and adding, removing or
+changing a server other than in its `max_inflight`, take a restart. An applied file logs
+`config_reloaded` with the keys it changed. In a container, `docker kill --signal HUP <container>`
+sends the signal.
 
 ## Shutdown
 

@@ -1,7 +1,9 @@
+#include "admission.hpp"
 #include "circuit.hpp"
 #include "config.hpp"
 #include "log.hpp"
 #include "naming.hpp"
+#include "reload.hpp"
 #include "test_helpers.hpp"
 #include "tls.hpp"
 #include "upstream.hpp"
@@ -13,6 +15,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <random>
 #include <set>
 
@@ -479,6 +482,94 @@ TEST(TlsFiles, UnusableFilesFailTheCheckNamingTheKey) {
     } catch (const ConfigError& error) {
         EXPECT_EQ(error.key(), "upstreams.web.tls");
     }
+}
+
+TEST(LogRedaction, SecretsAddedLaterAreCleanedAndEarlierReferencesStayValid) {
+    auto redactor = std::make_shared<Redactor>();
+    redactor->add("first-secret-value");
+    redactor->add("first-secret-value");
+    EXPECT_EQ(redactor->size(), 1U);
+    std::vector<std::string> lines;
+    Logger logger(
+        LogLevel::eInfo, [&lines](std::string_view line) { lines.emplace_back(line); }, redactor);
+    const Redactor& before = logger.redactor();
+    logger.add_secrets({"first-secret-value"});
+    EXPECT_EQ(&logger.redactor(), &before) << "a known secret made a new redactor";
+    logger.add_secrets({"second-secret-value"});
+    EXPECT_NE(&logger.redactor(), &before);
+    EXPECT_EQ(before.apply("second-secret-value"), "second-secret-value");
+    logger.info("event", {{"a", "first-secret-value"}, {"b", "second-secret-value"}});
+    logger.debug("hidden");
+    logger.set_level(LogLevel::eDebug);
+    logger.debug("shown");
+    ASSERT_EQ(lines.size(), 2U);
+    EXPECT_EQ(lines[0].find("secret-value"), std::string::npos) << lines[0];
+    EXPECT_NE(lines[1].find("shown"), std::string::npos);
+}
+
+TEST(InFlightLimit, ANewCeilingAppliesToTheNextCall) {
+    InFlightLimit limit(2);
+    ASSERT_TRUE(limit.try_acquire());
+    ASSERT_TRUE(limit.try_acquire());
+    limit.set_limit(1);
+    EXPECT_FALSE(limit.try_acquire());
+    limit.release();
+    EXPECT_FALSE(limit.try_acquire()) << "one call is still in flight";
+    limit.release();
+    EXPECT_TRUE(limit.try_acquire());
+    limit.set_limit(3);
+    EXPECT_TRUE(limit.try_acquire());
+    EXPECT_TRUE(limit.try_acquire());
+    EXPECT_FALSE(limit.try_acquire());
+    EXPECT_EQ(limit.in_flight(), 3U);
+    EXPECT_EQ(limit.limit(), 3U);
+}
+
+TEST(ConfigReload, ComparesKeyByKey) {
+    const nlohmann::json base = {
+        {"auth", {{"tokens", {{{"principal", "ops"}, {"token", "token-a-0123456789abcdef"}}}}}},
+        {"upstreams",
+         {{"files", {{"command", {"server-files"}}}}, {"web", {{"url", "http://127.0.0.1:9/mcp"}}}}}};
+    const Config running = parse_config(base, "a.json", fake_env({}));
+    const auto same = compare_configs(running, running);
+    EXPECT_TRUE(same.live.empty());
+    EXPECT_TRUE(same.restart.empty());
+
+    auto changed = base;
+    changed["log_level"] = "warn";
+    changed["auth"]["tokens"][0]["token"] = "token-b-0123456789abcdef";
+    changed["limits"] = {
+        {"max_inflight_calls", 50}, {"max_inflight_per_upstream", 8}, {"call_timeout_ms", 500}};
+    changed["upstreams"]["web"]["max_inflight"] = 2;
+    const auto live = compare_configs(running, parse_config(changed, "a.json", fake_env({})));
+    EXPECT_TRUE(live.restart.empty());
+    EXPECT_EQ(live.live,
+              (std::vector<std::string>{"auth.tokens", "log_level", "limits.max_inflight_calls",
+                                        "limits.max_inflight_per_upstream", "limits.call_timeout_ms",
+                                        "upstreams.files.max_inflight", "upstreams.web.max_inflight"}));
+
+    using Keys = std::vector<std::string>;
+    const auto restart_of = [&](const std::function<void(nlohmann::json&)>& edit) {
+        auto document = base;
+        edit(document);
+        return compare_configs(running, parse_config(document, "a.json", fake_env({}))).restart;
+    };
+    EXPECT_EQ(restart_of([](nlohmann::json& d) { d["listen"] = {{"port", 8081}}; }),
+              Keys{"listen.port"});
+    EXPECT_EQ(restart_of([](nlohmann::json& d) { d.erase("auth"); }), Keys{"auth.tokens"});
+    EXPECT_EQ(restart_of([](nlohmann::json& d) { d["io_threads"] = 4; }), Keys{"io_threads"});
+    EXPECT_EQ(restart_of([](nlohmann::json& d) { d["limits"] = {{"max_result_bytes", 1048576}}; }),
+              Keys{"limits.max_result_bytes"});
+    // A launched server keeps its one session; the HTTP server's sessions follow the default.
+    EXPECT_EQ(restart_of([](nlohmann::json& d) { d["limits"] = {{"clients_per_upstream", 3}}; }),
+              (Keys{"limits.clients_per_upstream", "upstreams.web"}));
+    EXPECT_EQ(restart_of([](nlohmann::json& d) { d["upstreams"]["files"]["command"] = {"other"}; }),
+              Keys{"upstreams.files"});
+    EXPECT_EQ(restart_of([](nlohmann::json& d) { d["upstreams"].erase("web"); }),
+              Keys{"upstreams.web"});
+    EXPECT_EQ(
+        restart_of([](nlohmann::json& d) { d["upstreams"]["more"] = {{"command", {"server-more"}}}; }),
+        Keys{"upstreams.more"});
 }
 
 }  // namespace

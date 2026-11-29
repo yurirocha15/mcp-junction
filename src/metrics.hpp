@@ -109,6 +109,13 @@ class Metrics {
         dropped_[static_cast<std::size_t>(kind)].fetch_add(1, std::memory_order_relaxed);
     }
     void auth_failed() { auth_failures_.fetch_add(1, std::memory_order_relaxed); }
+    /// Counts a configuration reload, applied or refused.
+    void config_reloaded(bool applied) {
+        reloads_[applied ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
+    }
+    [[nodiscard]] std::uint64_t config_reloads(bool applied) const {
+        return reloads_[applied ? 0 : 1].load(std::memory_order_relaxed);
+    }
     [[nodiscard]] std::uint64_t auth_failures() const {
         return auth_failures_.load(std::memory_order_relaxed);
     }
@@ -134,6 +141,8 @@ class Metrics {
     std::array<std::atomic<std::uint64_t>, g_DROPPED_COUNT> dropped_{};
     std::atomic<std::int64_t> stdio_children_{0};
     std::atomic<std::uint64_t> auth_failures_{0};
+    /// Reloads applied, then refused.
+    std::array<std::atomic<std::uint64_t>, 2> reloads_{};
 };
 
 }  // namespace junction

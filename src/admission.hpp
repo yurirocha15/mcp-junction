@@ -6,7 +6,8 @@
 
 namespace junction {
 
-/// A count of calls in flight with a ceiling: a call past it is refused, never queued.
+/// A count of calls in flight with a ceiling: a call past it is refused, never queued. The ceiling
+/// may change while calls are in flight; a lower one refuses new calls until enough have ended.
 class InFlightLimit {
    public:
     explicit InFlightLimit(std::size_t limit) : limit_(limit) {}
@@ -17,7 +18,7 @@ class InFlightLimit {
     /// Counts one more call unless the limit is reached; returns whether it did.
     bool try_acquire() {
         auto current = count_.load(std::memory_order_relaxed);
-        while (current < limit_) {
+        while (current < limit_.load(std::memory_order_relaxed)) {
             if (count_.compare_exchange_weak(current, current + 1, std::memory_order_acq_rel)) {
                 return true;
             }
@@ -28,11 +29,12 @@ class InFlightLimit {
     void release() { count_.fetch_sub(1, std::memory_order_acq_rel); }
 
     [[nodiscard]] std::size_t in_flight() const { return count_.load(std::memory_order_acquire); }
-    [[nodiscard]] std::size_t limit() const { return limit_; }
+    [[nodiscard]] std::size_t limit() const { return limit_.load(std::memory_order_relaxed); }
+    void set_limit(std::size_t limit) { limit_.store(limit, std::memory_order_relaxed); }
 
    private:
     std::atomic<std::size_t> count_{0};
-    std::size_t limit_;
+    std::atomic<std::size_t> limit_;
 };
 
 /// One admitted call: holds a place in the gateway's limit and in its upstream's until it ends.
