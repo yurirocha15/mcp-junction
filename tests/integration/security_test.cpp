@@ -202,7 +202,11 @@ TEST(ChildEnvironment, OnlyOwnAndAllowlistedNames) {
                      {"b", stdio_upstream({}, "legacy", {{"env", {{"OWN_B", "value-of-b"}}}})}}));
     ::unsetenv("JUNCTION_PLANTED_VARIABLE");
     auto client = connect_client(runner.url(), true);
-    const std::set<std::string> allowlist = {"PATH", "HOME", "LANG", "TZ"};
+    std::set<std::string> allowlist = {"PATH", "HOME", "LANG", "TZ"};
+#ifdef __APPLE__
+    // CoreFoundation sets this variable in the environment of a process that loads it.
+    allowlist.insert("__CF_USER_TEXT_ENCODING");
+#endif
     for (const auto& [upstream, own] :
          std::vector<std::pair<std::string, std::string>>{{"a", "SECRET_A"}, {"b", "OWN_B"}}) {
         const auto outcome = call_tool(*client, upstream + "__env");
