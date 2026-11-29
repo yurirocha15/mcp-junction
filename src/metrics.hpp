@@ -108,6 +108,10 @@ class Metrics {
     void drop(DroppedKind kind) {
         dropped_[static_cast<std::size_t>(kind)].fetch_add(1, std::memory_order_relaxed);
     }
+    void auth_failed() { auth_failures_.fetch_add(1, std::memory_order_relaxed); }
+    [[nodiscard]] std::uint64_t auth_failures() const {
+        return auth_failures_.load(std::memory_order_relaxed);
+    }
     void child_started() { stdio_children_.fetch_add(1, std::memory_order_relaxed); }
     void child_ended() { stdio_children_.fetch_sub(1, std::memory_order_relaxed); }
 
@@ -129,6 +133,7 @@ class Metrics {
     std::array<std::atomic<std::uint64_t>, g_REJECTION_COUNT> rejected_{};
     std::array<std::atomic<std::uint64_t>, g_DROPPED_COUNT> dropped_{};
     std::atomic<std::int64_t> stdio_children_{0};
+    std::atomic<std::uint64_t> auth_failures_{0};
 };
 
 }  // namespace junction

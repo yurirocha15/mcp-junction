@@ -13,6 +13,7 @@ names the file and the key. `mcp-junction --config FILE --check` runs the same c
 | Key | Default | Meaning |
 |---|---|---|
 | `listen` | | The client endpoint, below. |
+| `auth` | | The tokens clients authenticate with, below. |
 | `admin` | | The admin endpoint, below. |
 | `io_threads` | `2` | Threads that serve clients and talk to the servers, 1 to 64. |
 | `log_level` | `"info"` | `"debug"`, `"info"`, `"warn"` or `"error"`. |
@@ -25,9 +26,30 @@ names the file and the key. `mcp-junction --config FILE --check` runs the same c
 |---|---|---|
 | `host` | `"127.0.0.1"` | The address clients connect to. |
 | `port` | `8080` | The port; `0` picks a free one. |
-| `insecure_bind` | `false` | Must be `true` for an address other than `localhost`, `127.0.0.0/8` or `::1`, since the gateway does not authenticate its clients. |
+| `insecure_bind` | `false` | Must be `true` for an address other than `localhost`, `127.0.0.0/8` or `::1`, unless both `tls` and `auth` are set. |
 | `allowed_origins` | `[]` | `Origin` values a browser request may carry. Requests without `Origin` are served; requests with one are refused unless it is listed. |
 | `allowed_hosts` | `[]` | Host names a request's `Host` header may name, compared without the port and regardless of case. Empty: a request that reaches a loopback address must name `localhost` or a loopback address, and other requests are not checked. |
+| `tls` | | Serve HTTPS, below. |
+
+### `listen.tls`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `certificate_file` | | PEM file of the gateway's certificate, followed by its intermediates. Required. |
+| `key_file` | | PEM file of the certificate's private key. Required. |
+| `client_ca_files` | `[]` | PEM files of certificate authorities. When set, a client must show a certificate one of them signed. |
+| `min_version` | `"1.2"` | The lowest TLS version accepted: `"1.2"` or `"1.3"`. |
+
+## `auth`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `tokens` | | A list of `{"principal": NAME, "token": VALUE}`. A client sends one of the tokens as `Authorization: Bearer`; other requests get HTTP status 401. |
+
+A token holds at least 16 characters and names a secret like the values of `env` (see Secrets).
+Two entries may share a principal, so a token can be replaced without a gap, but not a token. The
+principal, 1 to 128 printable characters without spaces, appears in the log line of each call the
+token's client makes. A client's session belongs to its principal.
 
 ## `admin`
 
@@ -78,7 +100,7 @@ server's tool and prompt names (`<id>__<name>`) and its resource URIs
 | Key | Default | Meaning |
 |---|---|---|
 | `command` | | The program the gateway launches and its arguments, for example `["npx", "-y", "server"]`. |
-| `url` | | The server's Streamable HTTP endpoint. Only `http://` URLs are supported. |
+| `url` | | The server's Streamable HTTP endpoint, an `http://` or `https://` URL. |
 | `protocol` | `"auto"` | `"modern"` speaks revision 2026-07-28 only, `"legacy"` the earlier revisions only, and `"auto"` asks the server and uses what it offers. |
 | `required` | `true` | The gateway does not start serving until a required server has listed its catalog. A server that is not required gets one attempt at start; if that fails, its tools are absent until the gateway restarts. |
 | `clients` | `1` launched, `clients_per_upstream` HTTP | Sessions with this server, 1 to 16. A launched server gets one process per session, so more than one splits its state. |
@@ -96,9 +118,28 @@ Only for a launched server:
 A launched server gets only `PATH`, `HOME`, `LANG` and `TZ` from the gateway's environment, plus
 its own `env`.
 
+Only for an HTTP server:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `bearer_token` | | Sent as `Authorization: Bearer` on every request to the server. It names a secret like the values of `env`. An `http://` URL takes a token only when its host is a loopback address. |
+| `tls` | | Certificate settings of an `https://` server, below. Without them the server's certificate must chain to an authority the system trusts. |
+
+### `upstreams.<id>.tls`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `system_roots` | `true` | Trust the operating system's certificate authorities as well as `ca_files`. |
+| `ca_files` | `[]` | PEM files of certificate authorities to trust. Required when `system_roots` is `false`. |
+| `certificate_file`, `key_file` | | The gateway's own certificate and key, for a server that asks for one. |
+| `server_name` | the URL's host | The name the server's certificate must hold, also sent as the TLS server name. |
+
+Relative paths of certificate and key files are read from the configuration file's directory.
+`--check` reads every certificate and key file.
+
 ## Secrets
 
-A value in `env` may name a secret instead of holding it:
+A value in `env`, a `bearer_token` or a client token may name a secret instead of holding it:
 
 - `${NAME}` is the gateway's environment variable `NAME`. The gateway does not start when it is
   unset.
@@ -106,5 +147,5 @@ A value in `env` may name a secret instead of holding it:
   read from the configuration file's directory. The file must pass the same ownership check as the
   configuration.
 
-The gateway replaces every resolved secret of 4 characters or more with `[redacted]` in its log,
-in the error texts it sends and in the results it passes on.
+The gateway replaces every resolved secret and every token of 4 characters or more with
+`[redacted]` in its log, in the error texts it sends and in the results it passes on.

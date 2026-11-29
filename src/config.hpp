@@ -38,6 +38,18 @@ enum class UpstreamProtocol {
     eLegacy,  ///< initialize and a session, as revisions up to 2025-11-25 use.
 };
 
+/// How the gateway checks an HTTPS upstream's certificate, and the certificate it shows.
+struct UpstreamTls {
+    /// Trust the operating system's certificate authorities as well as `ca_files`.
+    bool system_roots = true;
+    std::vector<std::filesystem::path> ca_files;
+    /// The gateway's own certificate and key, for a server that asks for one.
+    std::filesystem::path certificate_file;
+    std::filesystem::path key_file;
+    /// The name the server's certificate must hold, when it is not the URL's host.
+    std::string server_name;
+};
+
 /// One upstream MCP server.
 struct UpstreamConfig {
     std::string id;
@@ -50,6 +62,10 @@ struct UpstreamConfig {
     bool log_stderr = false;
     /// The server's Streamable HTTP endpoint, for a server the gateway does not launch.
     std::string url;
+    /// Sent as `Authorization: Bearer` on every request to an HTTP server; empty sends none.
+    std::string bearer_token;
+    /// Certificate settings of an `https://` server; unset trusts the system's authorities.
+    std::optional<UpstreamTls> tls;
     UpstreamProtocol protocol = UpstreamProtocol::eAuto;
     /// The gateway is not ready while a required upstream is unavailable.
     bool required = true;
@@ -63,6 +79,22 @@ struct UpstreamConfig {
     [[nodiscard]] bool launched() const { return !command.empty(); }
 };
 
+/// The certificate the client endpoint serves with, and the authorities of client certificates.
+struct ListenTls {
+    std::filesystem::path certificate_file;
+    std::filesystem::path key_file;
+    /// When set, a client must show a certificate that chains to one of these.
+    std::vector<std::filesystem::path> client_ca_files;
+    /// Accept TLS 1.3 only, instead of 1.2 and 1.3.
+    bool tls13_only = false;
+};
+
+/// A bearer token a client may send, and who it stands for.
+struct ClientToken {
+    std::string principal;
+    std::string token;
+};
+
 /// The whole gateway configuration, after defaults and checks.
 struct Config {
     std::string source;  ///< The file it was read from, for messages.
@@ -72,6 +104,9 @@ struct Config {
     bool insecure_bind = false;
     std::vector<std::string> allowed_origins;
     std::vector<std::string> allowed_hosts;
+    std::optional<ListenTls> listen_tls;
+    /// The tokens clients authenticate with; empty serves clients without authentication.
+    std::vector<ClientToken> client_tokens;
 
     bool admin_enabled = true;
     std::string admin_host = "127.0.0.1";
@@ -107,6 +142,9 @@ struct Config {
 
     /// Every value resolved from `${NAME}` or `file:`, so output can be cleaned of them.
     std::vector<std::string> secrets;
+
+    /// Clients connect over TLS and authenticate with a token.
+    [[nodiscard]] bool secured() const { return listen_tls.has_value() && !client_tokens.empty(); }
 
     /// The most bytes one message from an upstream may hold.
     [[nodiscard]] std::size_t response_cap_bytes() const {

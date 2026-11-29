@@ -1,6 +1,7 @@
 #include "config.hpp"
 #include "gateway.hpp"
 #include "log.hpp"
+#include "tls.hpp"
 
 #include <junction/version.hpp>
 
@@ -56,6 +57,7 @@ int main(int argc, char** argv) {
     junction::Config config;
     try {
         config = junction::load_config_file(config_path);
+        junction::check_tls(config);
     } catch (const std::exception& error) {
         std::cerr << "mcp-junction: " << error.what() << "\n";
         return 1;

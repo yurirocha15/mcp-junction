@@ -72,6 +72,7 @@ add_library(
   mcp-junction-core STATIC
   src/admin.cpp
   src/admission.cpp
+  src/auth.cpp
   src/catalog.cpp
   src/circuit.cpp
   src/config.cpp
@@ -80,12 +81,17 @@ add_library(
   src/metrics.cpp
   src/naming.cpp
   src/sanitize.cpp
+  src/tls.cpp
   src/upstream.cpp
   src/uri_codec.cpp)
 target_include_directories(
   mcp-junction-core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src"
                            "${CMAKE_CURRENT_BINARY_DIR}/generated")
-target_link_libraries(mcp-junction-core PUBLIC mcp::sdk_static)
+find_package(OpenSSL 3 REQUIRED)
+target_link_libraries(
+  mcp-junction-core
+  PUBLIC mcp::sdk_static
+  PRIVATE OpenSSL::Crypto)
 if(MSVC)
   target_compile_options(mcp-junction-core PRIVATE /W4)
 else()

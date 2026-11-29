@@ -1,4 +1,5 @@
 #include "test_helpers.hpp"
+#include "test_pki.hpp"
 #include "uri_codec.hpp"
 
 #include <mcp/client/error.hpp>
@@ -317,6 +318,169 @@ TEST(ResourceUri, UnmappedUriIsRefused) {
     // A result's own URIs are mapped, never fetched.
     (void)client->sync().read_resource(encode_resource_uri("web", "fixture://doc/parts"));
     EXPECT_EQ(upstream.state().reads.load(), reads_before + 1);
+}
+
+/// Whether connecting to @p url with @p setup fails.
+bool connect_fails(const std::string& url, const ClientSetup& setup) {
+    try {
+        (void)connect_client(url, true, setup);
+        return false;
+    } catch (const std::exception&) {
+        return true;
+    }
+}
+
+TEST(ListenTls, ClientsReachTheGatewayOverTlsOnly) {
+    const auto pki = make_test_pki(test_dir() + "/pki-listen");
+    HttpFixture upstream;
+    auto config = test_config({{"web", http_upstream(upstream.url(), "modern")}});
+    config["listen"]["tls"] = {{"certificate_file", pki.server_certificate},
+                               {"key_file", pki.server_key}};
+    GatewayRunner runner(config);
+    const std::string url = "https://127.0.0.1:" + std::to_string(runner.port()) + "/mcp";
+    for (const bool modern : {true, false}) {
+        ClientSetup trusted;
+        trusted.ca_file = pki.ca_file;
+        auto client = connect_client(url, modern, trusted);
+        EXPECT_EQ(call_tool(*client, "web__echo", {{"text", "over tls"}}).text, "over tls");
+    }
+    ClientSetup other;
+    other.ca_file = pki.other_ca_file;
+    EXPECT_TRUE(connect_fails(url, other));
+    EXPECT_TRUE(connect_fails("http://127.0.0.1:" + std::to_string(runner.port()) + "/mcp", {}));
+}
+
+TEST(ListenTls, ClientCertificatesAreRequiredWhenAuthoritiesAreSet) {
+    const auto pki = make_test_pki(test_dir() + "/pki-mtls");
+    HttpFixture upstream;
+    auto config = test_config({{"web", http_upstream(upstream.url(), "modern")}});
+    config["listen"]["tls"] = {{"certificate_file", pki.server_certificate},
+                               {"key_file", pki.server_key},
+                               {"client_ca_files", {pki.ca_file}}};
+    GatewayRunner runner(config);
+    const std::string url = "https://127.0.0.1:" + std::to_string(runner.port()) + "/mcp";
+    ClientSetup anonymous;
+    anonymous.ca_file = pki.ca_file;
+    EXPECT_TRUE(connect_fails(url, anonymous));
+    ClientSetup with_certificate = anonymous;
+    with_certificate.certificate_file = pki.client_certificate;
+    with_certificate.key_file = pki.client_key;
+    auto client = connect_client(url, true, with_certificate);
+    EXPECT_EQ(call_tool(*client, "web__echo", {{"text", "mutual"}}).text, "mutual");
+}
+
+TEST(ClientTokens, OnlyConfiguredTokensAreServedAndNamedInTheLog) {
+    HttpFixture upstream;
+    const std::string alice = "alice-token-0123456789abcdef";
+    const std::string bob = "bob-token-0123456789abcdef";
+    auto config = test_config({{"web", http_upstream(upstream.url(), "modern")}});
+    config["auth"] = {{"tokens",
+                       {{{"principal", "alice"}, {"token", "${ALICE_TOKEN}"}},
+                        {{"principal", "bob"}, {"token", bob}}}}};
+    GatewayRunner runner(config, true, [&](const std::string& name) -> std::optional<std::string> {
+        if (name == "ALICE_TOKEN") {
+            return alice;
+        }
+        return process_env(name);
+    });
+    for (const bool modern : {true, false}) {
+        EXPECT_TRUE(connect_fails(runner.url(), {}));
+        ClientSetup wrong;
+        wrong.bearer_token = "not-a-configured-token-at-all";
+        EXPECT_TRUE(connect_fails(runner.url(), wrong));
+        for (const auto& [principal, token] :
+             std::vector<std::pair<std::string, std::string>>{{"alice", alice}, {"bob", bob}}) {
+            ClientSetup setup;
+            setup.bearer_token = token;
+            auto client = connect_client(runner.url(), modern, setup);
+            EXPECT_EQ(call_tool(*client, "web__echo", {{"text", principal}}).text, principal);
+            EXPECT_TRUE(runner.logged("\"principal\":\"" + principal + "\""));
+        }
+    }
+    // A request without a token is refused before any token is checked, so only the wrong
+    // token of each round counts.
+    EXPECT_EQ(metric_value(metrics_text(runner), "junction_auth_failures_total"), 2);
+    for (const auto& line : runner.logs()) {
+        EXPECT_EQ(line.find(alice), std::string::npos) << line;
+        EXPECT_EQ(line.find(bob), std::string::npos) << line;
+    }
+}
+
+TEST(UpstreamTls, HttpsServerIsTrustedThroughItsAuthority) {
+    const auto pki = make_test_pki(test_dir() + "/pki-upstream");
+    FixtureOptions secure;
+    secure.tls_certificate = pki.server_certificate;
+    secure.tls_key = pki.server_key;
+    HttpFixture upstream(secure);
+    ASSERT_EQ(upstream.url().rfind("https://", 0), 0U);
+    {
+        GatewayRunner runner(test_config(
+            {{"web", http_upstream(upstream.url(), "modern", {{"tls", {{"ca_files", {pki.ca_file}}}}})},
+             {"named",
+              http_upstream(upstream.url(), "legacy",
+                            {{"tls", {{"ca_files", {pki.ca_file}}, {"server_name", "localhost"}}}})}}));
+        auto client = connect_client(runner.url(), true);
+        EXPECT_EQ(call_tool(*client, "web__echo", {{"text", "secure"}}).text, "secure");
+        EXPECT_EQ(call_tool(*client, "named__echo", {{"text", "named"}}).text, "named");
+    }
+    // Without the authority, and with a name the certificate does not hold, the server is not
+    // trusted.
+    GatewayRunner untrusted(test_config(
+        {{"system", http_upstream(upstream.url(), "modern", {{"required", false}})},
+         {"misnamed",
+          http_upstream(upstream.url(), "modern",
+                        {{"required", false},
+                         {"tls", {{"ca_files", {pki.ca_file}}, {"server_name", "other.example"}}}})}}));
+    const auto state = untrusted.gateway().readiness();
+    EXPECT_FALSE(state["upstreams"]["system"]["listed"].get<bool>());
+    EXPECT_FALSE(state["upstreams"]["misnamed"]["listed"].get<bool>());
+    EXPECT_TRUE(untrusted.logged("upstream_start_failed"));
+}
+
+TEST(UpstreamTls, ClientCertificateReachesAServerThatAsksForOne) {
+    const auto pki = make_test_pki(test_dir() + "/pki-upstream-mtls");
+    FixtureOptions secure;
+    secure.tls_certificate = pki.server_certificate;
+    secure.tls_key = pki.server_key;
+    secure.tls_client_ca = pki.ca_file;
+    HttpFixture upstream(secure);
+    GatewayRunner runner(test_config(
+        {{"web", http_upstream(upstream.url(), "modern",
+                               {{"tls",
+                                 {{"ca_files", {pki.ca_file}},
+                                  {"certificate_file", pki.client_certificate},
+                                  {"key_file", pki.client_key}}}})},
+         {"anonymous", http_upstream(upstream.url(), "modern",
+                                     {{"required", false}, {"tls", {{"ca_files", {pki.ca_file}}}}})}}));
+    auto client = connect_client(runner.url(), true);
+    EXPECT_EQ(call_tool(*client, "web__echo", {{"text", "mutual"}}).text, "mutual");
+    EXPECT_FALSE(runner.gateway().readiness()["upstreams"]["anonymous"]["listed"].get<bool>());
+}
+
+TEST(UpstreamCredentials, BearerTokenIsSentAndNeverLogged) {
+    const std::string token = "upstream-secret-token-0123456789";
+    FixtureOptions guarded;
+    guarded.bearer_token = token;
+    HttpFixture upstream(guarded);
+    GatewayRunner runner(
+        test_config(
+            {{"web", http_upstream(upstream.url(), "modern", {{"bearer_token", "${UP_TOKEN}"}})},
+             {"wrong",
+              http_upstream(upstream.url(), "legacy",
+                            {{"required", false}, {"bearer_token", "a-different-token-0123456789"}})}}),
+        true, [&](const std::string& name) -> std::optional<std::string> {
+            if (name == "UP_TOKEN") {
+                return token;
+            }
+            return process_env(name);
+        });
+    auto client = connect_client(runner.url(), false);
+    EXPECT_EQ(call_tool(*client, "web__echo", {{"text", "with a token"}}).text, "with a token");
+    EXPECT_FALSE(runner.gateway().readiness()["upstreams"]["wrong"]["listed"].get<bool>());
+    for (const auto& line : runner.logs()) {
+        EXPECT_EQ(line.find(token), std::string::npos) << line;
+        EXPECT_EQ(line.find("a-different-token"), std::string::npos) << line;
+    }
 }
 
 }  // namespace

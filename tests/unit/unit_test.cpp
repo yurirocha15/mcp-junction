@@ -3,6 +3,7 @@
 #include "log.hpp"
 #include "naming.hpp"
 #include "test_helpers.hpp"
+#include "tls.hpp"
 #include "upstream.hpp"
 #include "uri_codec.hpp"
 
@@ -148,7 +149,7 @@ TEST(ConfigSchema, ReportsFileAndKeyAndResolvesSecrets) {
         EXPECT_NE(std::string(error.what()).find("FILES_TOKEN"), std::string::npos);
     }
 
-    document = {{"upstreams", {{"web", {{"url", "https://example.com/mcp"}}}}}};
+    document = {{"upstreams", {{"web", {{"url", "ws://example.com/mcp"}}}}}};
     EXPECT_THROW((void)parse_config(document, "a.json", fake_env({})), ConfigError);
     document = {{"upstreams", {{"bad_id", {{"url", "http://127.0.0.1:1/mcp"}}}}}};
     EXPECT_THROW((void)parse_config(document, "a.json", fake_env({})), ConfigError);
@@ -342,6 +343,142 @@ TEST(SupervisorBackoff, DoublesUpToTheCapWithBoundedJitter) {
     EXPECT_EQ(restart_backoff(0, milliseconds(1000), milliseconds(60000), 0.0), milliseconds(800));
     EXPECT_EQ(restart_backoff(0, milliseconds(1000), milliseconds(60000), 1.0), milliseconds(1200));
     EXPECT_EQ(restart_backoff(10, milliseconds(1000), milliseconds(60000), 1.0), milliseconds(60000));
+}
+
+TEST(TlsAndAuthConfig, KeysAreCheckedAndSecretsKept) {
+    const auto refused_key = [](const nlohmann::json& document) -> std::string {
+        try {
+            (void)parse_config(document, "/etc/junction/junction.json",
+                               fake_env({{"TOKEN", "env-token-0123456789"}}));
+        } catch (const ConfigError& error) {
+            return error.key();
+        }
+        return "accepted";
+    };
+    const auto remote = [](nlohmann::json entry) {
+        return nlohmann::json{{"upstreams", {{"web", std::move(entry)}}}};
+    };
+    // HTTPS upstreams take TLS settings, relative paths from the file's directory, and a token.
+    auto document = remote({{"url", "https://mcp.example.com/mcp"},
+                            {"bearer_token", "${TOKEN}"},
+                            {"tls",
+                             {{"ca_files", {"ca.pem"}},
+                              {"system_roots", false},
+                              {"certificate_file", "/abs/client.pem"},
+                              {"key_file", "client-key.pem"},
+                              {"server_name", "mcp.internal"}}}});
+    auto config = parse_config(document, "/etc/junction/junction.json",
+                               fake_env({{"TOKEN", "env-token-0123456789"}}));
+    ASSERT_TRUE(config.upstreams[0].tls.has_value());
+    const auto& tls = *config.upstreams[0].tls;
+    EXPECT_EQ(tls.ca_files, (std::vector<std::filesystem::path>{"/etc/junction/ca.pem"}));
+    EXPECT_EQ(tls.certificate_file, std::filesystem::path("/abs/client.pem"));
+    EXPECT_EQ(tls.key_file, std::filesystem::path("/etc/junction/client-key.pem"));
+    EXPECT_FALSE(tls.system_roots);
+    EXPECT_EQ(tls.server_name, "mcp.internal");
+    EXPECT_EQ(config.upstreams[0].bearer_token, "env-token-0123456789");
+    EXPECT_NE(std::find(config.secrets.begin(), config.secrets.end(), "env-token-0123456789"),
+              config.secrets.end());
+    // A literal token is a secret too.
+    config = parse_config(
+        remote({{"url", "https://mcp.example.com/mcp"}, {"bearer_token", "literal-token"}}), "a.json",
+        fake_env({}));
+    EXPECT_NE(std::find(config.secrets.begin(), config.secrets.end(), "literal-token"),
+              config.secrets.end());
+
+    EXPECT_EQ(refused_key(remote({{"url", "http://mcp.example.com/mcp"}, {"bearer_token", "t"}})),
+              "upstreams.web.bearer_token");
+    EXPECT_EQ(refused_key(remote({{"url", "http://127.0.0.1:9/mcp"}, {"bearer_token", "t"}})),
+              "accepted");
+    EXPECT_EQ(refused_key(remote({{"url", "http://[::1]:9/mcp"}, {"bearer_token", "t"}})), "accepted");
+    EXPECT_EQ(refused_key(remote({{"url", "https://x/mcp"}, {"bearer_token", ""}})),
+              "upstreams.web.bearer_token");
+    EXPECT_EQ(
+        refused_key(remote({{"url", "http://127.0.0.1:9/mcp"}, {"tls", nlohmann::json::object()}})),
+        "upstreams.web.tls");
+    EXPECT_EQ(refused_key(remote({{"command", {"server"}}, {"bearer_token", "t"}})),
+              "upstreams.web.bearer_token");
+    EXPECT_EQ(refused_key(remote({{"url", "https://x/mcp"}, {"tls", {{"system_roots", false}}}})),
+              "upstreams.web.tls.ca_files");
+    EXPECT_EQ(refused_key(remote({{"url", "https://x/mcp"}, {"tls", {{"key_file", "k.pem"}}}})),
+              "upstreams.web.tls.certificate_file");
+    EXPECT_EQ(refused_key(remote({{"url", "https://x/mcp"}, {"tls", {{"verify", false}}}})),
+              "upstreams.web.tls.verify");
+
+    // The client endpoint's TLS and tokens.
+    document = one_upstream();
+    document["listen"] = {{"tls",
+                           {{"certificate_file", "cert.pem"},
+                            {"key_file", "key.pem"},
+                            {"client_ca_files", {"clients.pem"}},
+                            {"min_version", "1.3"}}}};
+    document["auth"] = {{"tokens", {{{"principal", "alice"}, {"token", "${TOKEN}"}}}}};
+    config = parse_config(document, "/etc/junction/junction.json",
+                          fake_env({{"TOKEN", "env-token-0123456789"}}));
+    ASSERT_TRUE(config.listen_tls.has_value());
+    EXPECT_EQ(config.listen_tls->certificate_file, std::filesystem::path("/etc/junction/cert.pem"));
+    EXPECT_EQ(config.listen_tls->client_ca_files,
+              (std::vector<std::filesystem::path>{"/etc/junction/clients.pem"}));
+    EXPECT_TRUE(config.listen_tls->tls13_only);
+    ASSERT_EQ(config.client_tokens.size(), 1U);
+    EXPECT_EQ(config.client_tokens[0].principal, "alice");
+    EXPECT_NE(std::find(config.secrets.begin(), config.secrets.end(), "env-token-0123456789"),
+              config.secrets.end());
+
+    const auto with_auth = [](nlohmann::json tokens) {
+        nlohmann::json value = one_upstream();
+        value["auth"] = {{"tokens", std::move(tokens)}};
+        return value;
+    };
+    EXPECT_EQ(refused_key(with_auth({{{"principal", "alice"}, {"token", "short"}}})),
+              "auth.tokens[0].token");
+    EXPECT_EQ(refused_key(with_auth({{{"principal", "a"}, {"token", "same-token-0123456789"}},
+                                     {{"principal", "b"}, {"token", "same-token-0123456789"}}})),
+              "auth.tokens[1].token");
+    EXPECT_EQ(refused_key(with_auth({{{"principal", "has space"}, {"token", "token-0123456789ab"}}})),
+              "auth.tokens[0].principal");
+    EXPECT_EQ(refused_key(with_auth(nlohmann::json::array())), "auth.tokens");
+    nlohmann::json no_key = one_upstream();
+    no_key["listen"] = {{"tls", {{"certificate_file", "cert.pem"}}}};
+    EXPECT_EQ(refused_key(no_key), "listen.tls.key_file");
+    no_key["listen"]["tls"]["key_file"] = "key.pem";
+    no_key["listen"]["tls"]["min_version"] = "1.1";
+    EXPECT_EQ(refused_key(no_key), "listen.tls.min_version");
+}
+
+TEST(BindPolicy, NonLoopbackIsAllowedWithTlsAndTokensTogether) {
+    const nlohmann::json tls = {{"certificate_file", "cert.pem"}, {"key_file", "key.pem"}};
+    const nlohmann::json auth = {
+        {"tokens", {{{"principal", "alice"}, {"token", "token-0123456789ab"}}}}};
+    nlohmann::json document = one_upstream();
+    document["listen"] = {{"host", "0.0.0.0"}, {"tls", tls}};
+    EXPECT_THROW((void)parse_config(document, "a.json", fake_env({})), ConfigError);
+    document["auth"] = auth;
+    EXPECT_NO_THROW((void)parse_config(document, "a.json", fake_env({})));
+    document["listen"].erase("tls");
+    EXPECT_THROW((void)parse_config(document, "a.json", fake_env({})), ConfigError);
+}
+
+TEST(TlsFiles, UnusableFilesFailTheCheckNamingTheKey) {
+    nlohmann::json document = one_upstream();
+    document["listen"] = {
+        {"tls", {{"certificate_file", "/nonexistent/cert.pem"}, {"key_file", "/nonexistent/key.pem"}}}};
+    const auto config = parse_config(document, "a.json", fake_env({}));
+    try {
+        check_tls(config);
+        FAIL() << "a missing certificate passed the check";
+    } catch (const ConfigError& error) {
+        EXPECT_EQ(error.key(), "listen.tls");
+    }
+    nlohmann::json upstream = {
+        {"upstreams",
+         {{"web", {{"url", "https://x/mcp"}, {"tls", {{"ca_files", {"/nonexistent/ca.pem"}}}}}}}}};
+    try {
+        check_tls(parse_config(upstream, "a.json", fake_env({})));
+        FAIL() << "a missing authority passed the check";
+    } catch (const ConfigError& error) {
+        EXPECT_EQ(error.key(), "upstreams.web.tls");
+    }
 }
 
 }  // namespace

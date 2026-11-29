@@ -1,9 +1,11 @@
 #include "gateway.hpp"
 
 #include "admin.hpp"
+#include "auth.hpp"
 #include "catalog.hpp"
 #include "log.hpp"
 #include "sanitize.hpp"
+#include "tls.hpp"
 #include "upstream.hpp"
 
 #include <junction/version.hpp>
@@ -128,6 +130,9 @@ Gateway::Gateway(Config config, std::shared_ptr<Logger> logger, EnvLookup env)
       logger_(std::move(logger)),
       env_(std::move(env)),
       metrics_(std::make_unique<Metrics>(upstream_ids(config_))),
+      listen_tls_(make_listen_tls(config_)),
+      tokens_(config_.client_tokens.empty() ? nullptr
+                                            : std::make_unique<TokenTable>(config_.client_tokens)),
       global_limit_(config_.max_inflight_calls),
       server_(server_info(), server_capabilities()) {
     // The upstream checks the arguments of its own tools; the gateway checks results only for
@@ -165,6 +170,18 @@ void Gateway::run() {
         if (!config_.allowed_hosts.empty()) {
             manager.set_allowed_hosts(config_.allowed_hosts);
         }
+        if (listen_tls_) {
+            manager.set_tls(listen_tls_);
+        }
+        if (tokens_) {
+            manager.set_bearer_token_validator([this](std::string_view token) {
+                auto validation = tokens_->check(token);
+                if (!validation.accepted) {
+                    metrics_->auth_failed();
+                }
+                return validation;
+            });
+        }
     };
     options.on_start = [this](mcp::StreamableHttpSessionManager& manager) -> mcp::Task<void> {
         return start(manager.get_executor());
@@ -174,8 +191,10 @@ void Gateway::run() {
     options.drain_timeout = config_.drain_timeout;
     options.shutdown_timeout = config_.shutdown_timeout;
     const std::string host = config_.listen_host == "localhost" ? "127.0.0.1" : config_.listen_host;
-    if (config_.insecure_bind && !is_loopback_host(host)) {
-        logger_->warn("insecure_bind", {{"host", host}, {"note", "clients are not authenticated"}});
+    if (config_.insecure_bind && !is_loopback_host(host) && !config_.secured()) {
+        logger_->warn("insecure_bind", {{"host", host},
+                                        {"note", tokens_ ? "client tokens travel without TLS"
+                                                         : "clients are not authenticated"}});
     }
     server_.run_http(host, config_.listen_port, options);
 }
@@ -423,13 +442,17 @@ mcp::Task<Gateway::Forwarded> Gateway::forward(std::shared_ptr<const Route> rout
         const auto duration =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started)
                 .count();
+        nlohmann::json fields = {{"request_id", call_id},
+                                 {"upstream", upstream.id()},
+                                 {"method", method_label(method)},
+                                 {"name", route->listed},
+                                 {"outcome", outcome_label(forwarded.outcome)},
+                                 {"duration_ms", duration}};
+        if (context != nullptr && !context->principal().empty()) {
+            fields["principal"] = std::string(context->principal());
+        }
         logger_->log(is_failure(forwarded.outcome) ? LogLevel::eWarn : LogLevel::eInfo, "call",
-                     {{"request_id", call_id},
-                      {"upstream", upstream.id()},
-                      {"method", method_label(method)},
-                      {"name", route->listed},
-                      {"outcome", outcome_label(forwarded.outcome)},
-                      {"duration_ms", duration}});
+                     std::move(fields));
     }
     if (is_failure(forwarded.outcome)) {
         std::string text;

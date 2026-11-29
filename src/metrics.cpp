@@ -192,6 +192,9 @@ std::string Metrics::render() const {
                "reason=\"" + std::string(g_REJECTION_LABELS[r]) + "\"",
                std::to_string(rejected_[r].load()));
     }
+    header(out, "junction_auth_failures_total", "counter",
+           "Client requests refused because their bearer token is not a configured one.");
+    sample(out, "junction_auth_failures_total", "", std::to_string(auth_failures_.load()));
     return out;
 }
 

@@ -8,6 +8,7 @@
 #include <mcp/client/client.hpp>
 #include <mcp/core/async.hpp>
 #include <mcp/core/executor.hpp>
+#include <mcp/transport/tls.hpp>
 
 #include <boost/asio/steady_timer.hpp>
 
@@ -112,6 +113,8 @@ class Upstream : public std::enable_shared_from_this<Upstream> {
     Metrics& metrics_;
     UpstreamMetrics* upstream_metrics_;
     EnvLookup env_;
+    /// The TLS context of an https:// upstream with its own settings; null for the defaults.
+    std::shared_ptr<const mcp::TlsClientContext> tls_;
     InFlightLimit limit_;
     CircuitBreaker circuit_;
     std::vector<std::shared_ptr<Session>> sessions_;

@@ -1,9 +1,11 @@
 #include "gateway_runner.hpp"
 
-#include <gtest/gtest.h>
-
 #include <mcp/client/endpoint.hpp>
 #include <mcp/client/sync_client.hpp>
+#include <mcp/transport/http_client.hpp>
+#include <mcp/transport/tls.hpp>
+
+#include <gtest/gtest.h>
 
 #include <filesystem>
 #include <stdexcept>
@@ -140,6 +142,30 @@ mcp::ClientOptions client_options(bool modern) {
 
 std::unique_ptr<mcp::Client> connect_client(const std::string& url, bool modern) {
     auto client = std::make_unique<mcp::Client>(mcp::Endpoint::http(url), client_options(modern));
+    client->sync().connect("junction-test", "1.0");
+    return client;
+}
+
+std::unique_ptr<mcp::Client> connect_client(const std::string& url, bool modern,
+                                            const ClientSetup& setup) {
+    mcp::HttpEndpointOptions http;
+    http.configure = [setup](mcp::HttpClientTransport& transport) {
+        if (!setup.ca_file.empty() || !setup.certificate_file.empty()) {
+            mcp::TlsClientOptions tls;
+            if (!setup.ca_file.empty()) {
+                tls.use_system_roots = false;
+                tls.ca_files = {setup.ca_file};
+            }
+            tls.client_certificate_file = setup.certificate_file;
+            tls.client_key_file = setup.key_file;
+            transport.set_tls(tls);
+        }
+        if (!setup.bearer_token.empty()) {
+            transport.set_bearer_token_provider([token = setup.bearer_token] { return token; });
+        }
+    };
+    auto client = std::make_unique<mcp::Client>(mcp::Endpoint::http(url, std::move(http)),
+                                                client_options(modern));
     client->sync().connect("junction-test", "1.0");
     return client;
 }

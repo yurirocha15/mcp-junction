@@ -74,6 +74,19 @@ mcp::ClientOptions client_options(bool modern);
 /// A downstream client connected to @p url, running its own event loop.
 std::unique_ptr<mcp::Client> connect_client(const std::string& url, bool modern);
 
+/// How a downstream client reaches an HTTPS or authenticating gateway.
+struct ClientSetup {
+    /// The only authority the client trusts; empty trusts the system's.
+    std::string ca_file;
+    std::string certificate_file;
+    std::string key_file;
+    std::string bearer_token;
+};
+
+/// A downstream client connected to @p url with @p setup.
+std::unique_ptr<mcp::Client> connect_client(const std::string& url, bool modern,
+                                            const ClientSetup& setup);
+
 /// The text of the first content item of @p result.
 std::string first_text(const mcp::CallToolResult& result);
 

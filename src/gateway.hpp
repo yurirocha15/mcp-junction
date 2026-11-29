@@ -10,6 +10,7 @@
 #include <mcp/core/executor.hpp>
 #include <mcp/protocol/completion.hpp>
 #include <mcp/server/server.hpp>
+#include <mcp/transport/tls.hpp>
 
 #include <boost/asio/steady_timer.hpp>
 
@@ -28,6 +29,7 @@ namespace junction {
 
 class AdminServer;
 class Logger;
+class TokenTable;
 class Upstream;
 struct Catalog;
 
@@ -111,6 +113,8 @@ class Gateway {
     std::shared_ptr<Logger> logger_;
     EnvLookup env_;
     std::unique_ptr<Metrics> metrics_;
+    std::shared_ptr<const mcp::TlsServerContext> listen_tls_;
+    std::unique_ptr<TokenTable> tokens_;
     InFlightLimit global_limit_;
     std::vector<std::shared_ptr<Upstream>> upstreams_;
     /// Upstreams whose catalog is registered.

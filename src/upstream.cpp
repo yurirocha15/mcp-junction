@@ -2,6 +2,7 @@
 
 #include "log.hpp"
 #include "metrics.hpp"
+#include "tls.hpp"
 
 #include <junction/version.hpp>
 
@@ -136,6 +137,7 @@ Upstream::Upstream(UpstreamConfig config, const Config& global, const mcp::Execu
       metrics_(metrics),
       upstream_metrics_(&metrics.upstream(config_.id)),
       env_(std::move(env)),
+      tls_(make_upstream_tls(global, config_)),
       limit_(config_.max_inflight),
       circuit_(global.circuit_failure_threshold, global.circuit_open_time) {
     for (std::size_t i = 0; i < config_.clients; ++i) {
@@ -205,8 +207,19 @@ std::shared_ptr<mcp::Client> Upstream::make_client(const std::shared_ptr<Session
         mcp::HttpEndpointOptions http;
         const std::size_t cap = global_.response_cap_bytes();
         const bool counts_exclusions = session->index == 0;
-        http.configure = [weak, cap, counts_exclusions](mcp::HttpClientTransport& client_transport) {
+        http.configure = [weak, cap, counts_exclusions, tls = tls_, token = config_.bearer_token,
+                          server_name = config_.tls ? config_.tls->server_name : std::string()](
+                             mcp::HttpClientTransport& client_transport) {
             client_transport.set_max_message_bytes(cap);
+            if (tls) {
+                client_transport.set_tls(tls);
+            }
+            if (!server_name.empty()) {
+                client_transport.set_server_name(server_name);
+            }
+            if (!token.empty()) {
+                client_transport.set_bearer_token_provider([token] { return token; });
+            }
             client_transport.set_warning_handler([weak, counts_exclusions](const std::string& warning) {
                 if (auto self = weak.lock()) {
                     if (counts_exclusions) {

@@ -19,9 +19,9 @@ limit, fails its start.
 The image from the `Dockerfile` runs the gateway as user `junction` (uid 10001) with
 `--config /etc/mcp-junction/junction.json`. Mount a configuration file owned by root or by uid
 10001, or run the container with `--user` set to the file's owner. To be reachable from outside
-the container, the file must set `listen.host` (and `admin.host`) to `0.0.0.0` with
-`insecure_bind: true`. Servers the gateway launches must be installed in an image built on this
-one.
+the container, the file must set `listen.host` to `0.0.0.0` with `listen.tls` and `auth`, or with
+`insecure_bind: true`, and `admin.host` to `0.0.0.0` with `admin.insecure_bind: true`. Servers the
+gateway launches must be installed in an image built on this one.
 
 ## Errors
 
@@ -86,12 +86,14 @@ The endpoint answers `GET` and `HEAD` only.
 | `junction_stdio_children` | | Server processes the gateway launched that are running. |
 | `junction_dropped_notifications_total` | `kind` | Server notifications the gateway does not pass on: `log`, `resource_updated`, `progress`. |
 | `junction_rejected_calls_total` | `reason` | Calls the gateway refused or failed itself: `busy`, `too_large`, `shutting_down`. |
+| `junction_auth_failures_total` | | Client requests refused for a bearer token that is not one of `auth.tokens`. |
 
 ## Logs
 
 The gateway writes one JSON object per line to standard error, with `ts`, `level` and `event`
 fields. Each forwarded call logs a `call` event with `request_id`, `upstream`, `method`, `name`,
-`outcome` and `duration_ms`, at `info` level, or `warn` when the call failed. Other events name
+`outcome`, `duration_ms` and, for a client that authenticated, `principal`, at `info` level, or
+`warn` when the call failed. Other events name
 what happened to a server, such as `upstream_ready`, `upstream_restarted`,
 `upstream_circuit_opened` or `upstream_rebuild_scheduled`.
 

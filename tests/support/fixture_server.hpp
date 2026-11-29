@@ -29,6 +29,13 @@ struct FixtureOptions {
     std::string count_file;
     /// The loopback port an HttpFixture listens on; 0 lets the system choose.
     std::uint16_t port = 0;
+    /// Serve HTTPS with this certificate and key; empty serves plain HTTP.
+    std::string tls_certificate;
+    std::string tls_key;
+    /// With TLS, require a client certificate from this authority.
+    std::string tls_client_ca;
+    /// Refuse requests that do not carry this bearer token; empty accepts every request.
+    std::string bearer_token;
 };
 
 /// What an in-process fixture saw.
@@ -63,7 +70,7 @@ class HttpFixture {
 
     [[nodiscard]] std::uint16_t port() const { return port_; }
     [[nodiscard]] std::string url() const {
-        return "http://127.0.0.1:" + std::to_string(port_) + "/mcp";
+        return std::string(tls_ ? "https" : "http") + "://127.0.0.1:" + std::to_string(port_) + "/mcp";
     }
     [[nodiscard]] FixtureState& state() { return *state_; }
     /// Legacy sessions open on the fixture.
@@ -79,6 +86,7 @@ class HttpFixture {
     std::atomic<mcp::StreamableHttpSessionManager*> manager_{nullptr};
     std::thread thread_;
     std::uint16_t port_ = 0;
+    bool tls_ = false;
 };
 
 }  // namespace junction::test

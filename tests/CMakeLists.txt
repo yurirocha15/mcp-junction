@@ -23,11 +23,13 @@ target_link_libraries(junction-fixture PRIVATE mcp::sdk_static)
 add_library(
   junction-test-support STATIC
   support/fixture_server.cpp support/gateway_runner.cpp
-  support/scripted_upstream.cpp support/test_helpers.cpp)
+  support/scripted_upstream.cpp support/test_helpers.cpp support/test_pki.cpp)
 target_include_directories(junction-test-support
                            PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/support")
-target_link_libraries(junction-test-support PUBLIC mcp-junction-core
-                                                   GTest::gtest)
+target_link_libraries(
+  junction-test-support
+  PUBLIC mcp-junction-core GTest::gtest
+  PRIVATE OpenSSL::Crypto)
 # Sanitizers keep freed memory aside, so memory bounds hold only without them.
 if(MCP_JUNCTION_SANITIZE OR MCP_JUNCTION_TSAN)
   set(_junction_memory_bounds 0)

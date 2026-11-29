@@ -201,6 +201,136 @@ std::string resolve_value(const std::string& source, const std::string& key, con
     return value;
 }
 
+/// The host of an `http://` or `https://` URL, without brackets around an IPv6 address.
+std::string url_host(std::string_view url) {
+    const auto scheme = url.find("://");
+    if (scheme == std::string_view::npos) {
+        return {};
+    }
+    url.remove_prefix(scheme + 3);
+    url = url.substr(0, url.find_first_of("/?#"));
+    if (const auto at = url.rfind('@'); at != std::string_view::npos) {
+        url.remove_prefix(at + 1);
+    }
+    if (!url.empty() && url.front() == '[') {
+        const auto close = url.find(']');
+        return std::string(url.substr(1, close == std::string_view::npos ? close : close - 1));
+    }
+    return std::string(url.substr(0, url.find(':')));
+}
+
+/// @p value as a path, taken relative to the directory of the configuration file.
+std::filesystem::path config_path(const std::string& source, const std::string& value) {
+    std::filesystem::path path(value);
+    if (path.is_relative()) {
+        path = std::filesystem::path(source).parent_path() / path;
+    }
+    return path;
+}
+
+std::vector<std::filesystem::path> config_paths(const std::string& source,
+                                                const std::vector<std::string>& values) {
+    std::vector<std::filesystem::path> paths;
+    paths.reserve(values.size());
+    for (const auto& value : values) {
+        paths.push_back(config_path(source, value));
+    }
+    return paths;
+}
+
+UpstreamTls parse_upstream_tls(const std::string& source, const Section& parent,
+                               const nlohmann::json& value) {
+    const Section section(source, value, parent.key("tls"),
+                          {"system_roots", "ca_files", "certificate_file", "key_file", "server_name"});
+    UpstreamTls tls;
+    section.read("system_roots", tls.system_roots);
+    std::vector<std::string> ca_files;
+    section.read("ca_files", ca_files);
+    tls.ca_files = config_paths(source, ca_files);
+    std::string certificate;
+    std::string key;
+    section.read("certificate_file", certificate);
+    section.read("key_file", key);
+    if (certificate.empty() != key.empty()) {
+        throw ConfigError(source, section.key(certificate.empty() ? "certificate_file" : "key_file"),
+                          "certificate_file and key_file go together");
+    }
+    if (!certificate.empty()) {
+        tls.certificate_file = config_path(source, certificate);
+        tls.key_file = config_path(source, key);
+    }
+    section.read("server_name", tls.server_name);
+    if (!tls.system_roots && tls.ca_files.empty()) {
+        throw ConfigError(source, section.key("ca_files"),
+                          "must name at least one file when system_roots is false");
+    }
+    return tls;
+}
+
+ListenTls parse_listen_tls(const std::string& source, const nlohmann::json& value) {
+    const Section section(source, value, "listen.tls",
+                          {"certificate_file", "key_file", "client_ca_files", "min_version"});
+    std::string certificate;
+    std::string key;
+    section.read("certificate_file", certificate);
+    section.read("key_file", key);
+    if (certificate.empty() || key.empty()) {
+        throw ConfigError(source, section.key(certificate.empty() ? "certificate_file" : "key_file"),
+                          "is required");
+    }
+    ListenTls tls;
+    tls.certificate_file = config_path(source, certificate);
+    tls.key_file = config_path(source, key);
+    std::vector<std::string> client_cas;
+    section.read("client_ca_files", client_cas);
+    tls.client_ca_files = config_paths(source, client_cas);
+    std::string min_version = "1.2";
+    section.read("min_version", min_version);
+    if (min_version != "1.2" && min_version != "1.3") {
+        throw ConfigError(source, section.key("min_version"), "must be \"1.2\" or \"1.3\"");
+    }
+    tls.tls13_only = min_version == "1.3";
+    return tls;
+}
+
+constexpr std::size_t g_MIN_TOKEN_CHARS = 16;
+constexpr std::size_t g_MAX_PRINCIPAL_CHARS = 128;
+
+std::vector<ClientToken> parse_auth(const std::string& source, const nlohmann::json& value,
+                                    const EnvLookup& env, std::vector<std::string>& secrets) {
+    const Section section(source, value, "auth", {"tokens"});
+    const auto* tokens = section.find("tokens");
+    if (tokens == nullptr || !tokens->is_array() || tokens->empty()) {
+        throw ConfigError(source, "auth.tokens", "must be a list of at least one token");
+    }
+    std::vector<ClientToken> parsed;
+    std::set<std::string> seen;
+    for (std::size_t i = 0; i < tokens->size(); ++i) {
+        const Section entry(source, (*tokens)[i], "auth.tokens[" + std::to_string(i) + "]",
+                            {"principal", "token"});
+        ClientToken token;
+        entry.read("principal", token.principal);
+        if (token.principal.empty() || token.principal.size() > g_MAX_PRINCIPAL_CHARS ||
+            std::any_of(token.principal.begin(), token.principal.end(),
+                        [](char c) { return c < 0x21 || c > 0x7e; })) {
+            throw ConfigError(source, entry.key("principal"),
+                              "must be 1 to 128 printable characters without spaces");
+        }
+        std::string text;
+        entry.read("token", text);
+        token.token = resolve_value(source, entry.key("token"), text, env, secrets);
+        if (token.token.size() < g_MIN_TOKEN_CHARS) {
+            throw ConfigError(source, entry.key("token"), "must hold at least 16 characters");
+        }
+        if (!seen.insert(token.token).second) {
+            throw ConfigError(source, entry.key("token"), "is the same as another token");
+        }
+        secrets.push_back(token.token);
+        parsed.push_back(std::move(token));
+    }
+    return parsed;
+}
+
 UpstreamProtocol parse_protocol(const std::string& source, const std::string& key,
                                 const std::string& text) {
     if (text == "auto") {
@@ -219,8 +349,8 @@ UpstreamConfig parse_upstream(const std::string& source, const std::string& id,
                               const nlohmann::json& value, const Config& config, const EnvLookup& env,
                               std::vector<std::string>& secrets) {
     const Section section(source, value, "upstreams." + id,
-                          {"command", "env", "cwd", "stderr", "url", "protocol", "required",
-                           "max_restarts", "clients", "max_inflight"});
+                          {"command", "env", "cwd", "stderr", "url", "bearer_token", "tls", "protocol",
+                           "required", "max_restarts", "clients", "max_inflight"});
     if (!is_valid_upstream_id(id)) {
         throw ConfigError(source, "upstreams." + id,
                           "an upstream id holds 1 to 32 characters from a-z, 0-9 and '-'");
@@ -235,15 +365,42 @@ UpstreamConfig parse_upstream(const std::string& source, const std::string& id,
     if (upstream.launched() && upstream.command.front().empty()) {
         throw ConfigError(source, section.key("command"), "the program name is empty");
     }
-    if (!upstream.launched()) {
-        if (upstream.url.rfind("http://", 0) != 0) {
-            throw ConfigError(source, section.key("url"), "only http:// URLs are supported");
+    if (upstream.launched()) {
+        for (const char* key : {"bearer_token", "tls"}) {
+            if (section.find(key) != nullptr) {
+                throw ConfigError(source, section.key(key), "applies only to an HTTP server");
+            }
+        }
+    } else {
+        const bool https = upstream.url.rfind("https://", 0) == 0;
+        if (!https && upstream.url.rfind("http://", 0) != 0) {
+            throw ConfigError(source, section.key("url"), "must be an http:// or https:// URL");
         }
         for (const char* key : {"env", "cwd", "stderr", "max_restarts"}) {
             if (section.find(key) != nullptr) {
                 throw ConfigError(source, section.key(key),
                                   "applies only to a server the gateway launches");
             }
+        }
+        if (const auto* tls = section.find("tls")) {
+            if (!https) {
+                throw ConfigError(source, section.key("tls"), "applies only to an https:// URL");
+            }
+            upstream.tls = parse_upstream_tls(source, section, *tls);
+        }
+        std::string token;
+        section.read("bearer_token", token);
+        if (section.find("bearer_token") != nullptr) {
+            upstream.bearer_token =
+                resolve_value(source, section.key("bearer_token"), token, env, secrets);
+            if (upstream.bearer_token.empty()) {
+                throw ConfigError(source, section.key("bearer_token"), "is empty");
+            }
+            if (!https && !is_loopback_host(url_host(upstream.url))) {
+                throw ConfigError(source, section.key("bearer_token"),
+                                  "needs an https:// URL, or an http:// URL of a loopback host");
+            }
+            secrets.push_back(upstream.bearer_token);
         }
     }
     if (const auto* env_object = section.find("env")) {
@@ -317,12 +474,16 @@ Config parse_config(const nlohmann::json& document, const std::string& source, c
     Config config;
     config.source = source;
     const Section root(source, document, "",
-                       {"listen", "admin", "io_threads", "log_level", "limits", "upstreams"});
+                       {"listen", "admin", "auth", "io_threads", "log_level", "limits", "upstreams"});
 
     if (const auto* listen = root.find("listen")) {
-        const Section section(source, *listen, "listen",
-                              {"host", "port", "insecure_bind", "allowed_origins", "allowed_hosts"});
+        const Section section(
+            source, *listen, "listen",
+            {"host", "port", "insecure_bind", "allowed_origins", "allowed_hosts", "tls"});
         section.read("host", config.listen_host);
+        if (const auto* tls = section.find("tls")) {
+            config.listen_tls = parse_listen_tls(source, *tls);
+        }
         section.read("port", config.listen_port, 0, 65535);
         section.read("insecure_bind", config.insecure_bind);
         section.read("allowed_origins", config.allowed_origins);
@@ -334,6 +495,9 @@ Config parse_config(const nlohmann::json& document, const std::string& source, c
         section.read("host", config.admin_host);
         section.read("port", config.admin_port, 0, 65535);
         section.read("insecure_bind", config.admin_insecure_bind);
+    }
+    if (const auto* auth = root.find("auth")) {
+        config.client_tokens = parse_auth(source, *auth, env, config.secrets);
     }
     root.read("io_threads", config.io_threads, 1, 64);
     root.read("log_level", config.log_level);
@@ -414,11 +578,10 @@ Config parse_config(const nlohmann::json& document, const std::string& source, c
                               " processes, more than " + std::to_string(config.max_stdio_children));
     }
 
-    if (!is_loopback_host(config.listen_host) && !config.insecure_bind) {
-        throw ConfigError(
-            source, "listen.host",
-            "a non-loopback address needs listen.insecure_bind: true, since the gateway does not "
-            "authenticate its clients");
+    if (!is_loopback_host(config.listen_host) && !config.insecure_bind && !config.secured()) {
+        throw ConfigError(source, "listen.host",
+                          "a non-loopback address needs listen.tls and auth.tokens, or "
+                          "listen.insecure_bind: true");
     }
     if (config.admin_enabled && !is_loopback_host(config.admin_host) && !config.admin_insecure_bind) {
         throw ConfigError(source, "admin.host",

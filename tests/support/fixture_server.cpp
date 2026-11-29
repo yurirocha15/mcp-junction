@@ -5,6 +5,7 @@
 #include <mcp/protocol/elicitation.hpp>
 #include <mcp/protocol/sampling.hpp>
 #include <mcp/server/http_run_options.hpp>
+#include <mcp/transport/tls.hpp>
 
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/this_coro.hpp>
@@ -273,17 +274,34 @@ void add_fixture_features(mcp::Server& server, std::shared_ptr<FixtureState> sta
 
 HttpFixture::HttpFixture(FixtureOptions options)
     : state_(std::make_shared<FixtureState>()),
-      server_(std::make_unique<mcp::Server>("fixture", "1.0.0")) {
+      server_(std::make_unique<mcp::Server>("fixture", "1.0.0")),
+      tls_(!options.tls_certificate.empty()) {
     add_fixture_features(*server_, state_, options);
     mcp::ServerProtocolPolicy policy;
     policy.serve_modern = options.modern;
     policy.serve_legacy = options.legacy;
     server_->set_protocol_policy(policy);
-    thread_ = std::thread([this, port = options.port] {
+    thread_ = std::thread([this, options] {
         mcp::HttpRunOptions run;
-        run.configure = [this](mcp::StreamableHttpSessionManager& manager) { manager_ = &manager; };
+        run.configure = [this, options](mcp::StreamableHttpSessionManager& manager) {
+            manager_ = &manager;
+            if (tls_) {
+                mcp::TlsServerOptions tls;
+                tls.certificate_chain_file = options.tls_certificate;
+                tls.private_key_file = options.tls_key;
+                if (!options.tls_client_ca.empty()) {
+                    tls.client_auth = mcp::TlsServerOptions::ClientAuth::eRequired;
+                    tls.client_ca_files = {options.tls_client_ca};
+                }
+                manager.set_tls(tls);
+            }
+            if (!options.bearer_token.empty()) {
+                manager.set_bearer_token_validator(
+                    [token = options.bearer_token](std::string_view sent) { return sent == token; });
+            }
+        };
         run.shutdown_timeout = std::chrono::seconds(5);
-        server_->run_http("127.0.0.1", port, run);
+        server_->run_http("127.0.0.1", options.port, run);
     });
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while ((port_ = server_->bound_port()) == 0) {
