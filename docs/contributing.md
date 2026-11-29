@@ -16,6 +16,9 @@ The tests carry labels, so `ctest -L <label>` runs one group: `unit`, `integrati
 `-DMCP_JUNCTION_TSAN=ON` with ThreadSanitizer. Sanitizer builds skip the memory bounds, since the
 sanitizers keep freed memory aside.
 
+The benchmark and its scripts are described in [`bench/README.md`](../bench/README.md);
+`python3 -m pytest bench/tests -q` tests the scripts without starting a container.
+
 ## Toolchains
 
 The gateway builds with GCC 11 and Boost 1.74, the oldest versions it supports, and CI checks them

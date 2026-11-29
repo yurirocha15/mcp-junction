@@ -21,6 +21,10 @@ endif()
 option(MCP_JUNCTION_BUILD_TESTS "Build the tests" ${PROJECT_IS_TOP_LEVEL})
 option(MCP_JUNCTION_SANITIZE "Build with AddressSanitizer and UBSan" OFF)
 option(MCP_JUNCTION_TSAN "Build with ThreadSanitizer" OFF)
+option(MCP_JUNCTION_BUILD_BENCH "Build the benchmark's upstream server" OFF)
+option(MCP_JUNCTION_BENCH_STATIC
+       "Link the benchmark's upstream server statically, C library included"
+       OFF)
 # The SDK commit the gateway builds against. MCP_JUNCTION_SDK_GIT_TAG overrides
 # it, so a changed pin reaches existing build directories too.
 set(_junction_sdk_pin "1957873b54c651183d09b22c0f3648b039ac33a6")
@@ -107,4 +111,8 @@ install(TARGETS mcp-junction RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 if(MCP_JUNCTION_BUILD_TESTS)
   enable_testing()
   add_subdirectory(tests)
+endif()
+
+if(MCP_JUNCTION_BUILD_BENCH)
+  add_subdirectory(bench/upstream)
 endif()

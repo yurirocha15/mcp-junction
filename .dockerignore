@@ -4,3 +4,7 @@
 /build-*
 compile_commands.json
 CMakeUserPresets.json
+/bench/.harness
+/bench/results
+**/__pycache__
+**/.pytest_cache

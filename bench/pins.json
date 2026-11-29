@@ -1,0 +1,18 @@
+{
+  "checked": "2026-11-29",
+  "k6": {
+    "version": "v2.4.0",
+    "image": "grafana/k6:2.4.0@sha256:d41bb79cd8de5a7ad619b53570e3712633e8bff0937010a5c6c57a4747e7a276"
+  },
+  "agentgateway": {
+    "version": "v1.7.0",
+    "source": "https://github.com/agentgateway/agentgateway/releases/tag/v1.7.0",
+    "image": "ghcr.io/agentgateway/agentgateway:v1.7.0@sha256:60216aafb03d37f94e952ff3d51d2f630a65b10ecaebdc0a864882f92610c45b"
+  },
+  "docker-mcp-gateway": {
+    "version": "v0.44.3",
+    "commit": "7e0f34277c91855ad861eeff536b4fdc77420593",
+    "source": "https://github.com/docker/mcp-gateway/releases/tag/v0.44.3",
+    "image": "docker/mcp-gateway:v0.44.3@sha256:bae58d801fd4b73f6ad91e609b8ce5ec8868713825f33a2bb20a98f956d0bd46"
+  }
+}

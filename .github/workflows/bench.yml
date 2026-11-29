@@ -1,0 +1,64 @@
+name: Bench
+
+# The benchmark's scripts and the container image. Runs when a file either job reads changes.
+on:
+  push:
+    branches: [main]
+    paths:
+      - bench/**
+      - src/**
+      - CMakeLists.txt
+      - Dockerfile
+      - .dockerignore
+      - .github/workflows/bench.yml
+  pull_request:
+    paths:
+      - bench/**
+      - src/**
+      - CMakeLists.txt
+      - Dockerfile
+      - .dockerignore
+      - .github/workflows/bench.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  bench-scripts:
+    name: bench-scripts
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install pytest==9.2.0
+      - name: Test the driver, the gate and the summaries
+        run: python -m pytest bench/tests -q
+      - name: Check the k6 script
+        run: |
+          image="$(python3 -c 'import json; print(json.load(open("bench/pins.json"))["k6"]["image"])')"
+          docker run --rm -v "$PWD/bench:/scripts:ro" -e SERVER_URL=http://127.0.0.1:1/mcp \
+            "$image" inspect /scripts/gateway.js
+
+  container-smoke:
+    name: container-smoke
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the gateway image
+        run: docker build -t mcp-junction:ci .
+      - name: Build the benchmark's upstream image
+        run: docker build -f bench/upstream/Dockerfile -t junction-bench-upstream:ci .
+      - name: Start the image, call through it, stop it
+        run: >
+          python3 bench/smoke_image.py --image mcp-junction:ci
+          --upstream-image junction-bench-upstream:ci
