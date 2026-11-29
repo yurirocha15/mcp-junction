@@ -186,6 +186,7 @@ void Gateway::start_admin(const mcp::Executor& executor) {
 }
 
 mcp::Task<void> Gateway::start(mcp::Executor executor) {
+    auto timer = std::make_shared<boost::asio::steady_timer>(executor.get());
     {
         std::scoped_lock lock(state_mutex_);
         for (const auto& upstream_config : config_.upstreams) {
@@ -193,10 +194,9 @@ mcp::Task<void> Gateway::start(mcp::Executor executor) {
                                                             *logger_, *metrics_, env_));
         }
         registered_.assign(upstreams_.size(), false);
-        start_timer_ = std::make_shared<boost::asio::steady_timer>(executor.get());
+        start_timer_ = timer;
     }
     start_admin(executor);
-    auto timer = start_timer_;
     std::size_t round = 0;
     for (;;) {
         bool missing_required = false;
@@ -478,12 +478,15 @@ mcp::Task<void> Gateway::shutdown() {
     {
         std::scoped_lock lock(state_mutex_);
         upstreams = upstreams_;
-        if (start_timer_) {
-            start_timer_->cancel();
+        if (auto timer = start_timer_.lock()) {
+            timer->cancel();
         }
     }
+    // The admin listener's acceptor belongs to the event loop, which run_http() destroys when it
+    // returns: it is closed and released here, while the loop still runs.
     if (admin_) {
         admin_->close();
+        admin_.reset();
     }
     for (const auto& upstream : upstreams) {
         upstream->close();

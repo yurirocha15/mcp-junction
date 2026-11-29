@@ -96,8 +96,9 @@ class Gateway {
     std::atomic<bool> started_{false};
     std::atomic<bool> draining_{false};
     std::atomic<std::uint64_t> next_call_id_{1};
-    /// The pause between attempts to start the required upstreams.
-    std::shared_ptr<boost::asio::steady_timer> start_timer_;
+    /// The pause between attempts to start the required upstreams. start() owns the timer, so it
+    /// ends with the event loop; shutdown() only cancels it.
+    std::weak_ptr<boost::asio::steady_timer> start_timer_;
     mutable std::mutex state_mutex_;
     mcp::Server server_;
 };
