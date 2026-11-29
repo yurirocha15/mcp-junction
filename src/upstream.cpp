@@ -303,6 +303,9 @@ mcp::Task<Catalog> Upstream::open_session(std::shared_ptr<Session> session, bool
             has_tools = connected.capabilities.tools.has_value();
             has_prompts = connected.capabilities.prompts.has_value();
             has_resources = connected.capabilities.resources.has_value();
+            if (session->index == 0) {
+                completes_ = connected.capabilities.completions.has_value();
+            }
         }
         CatalogLimits limits;
         limits.max_items = global_.max_catalog_items;
@@ -396,7 +399,8 @@ std::shared_ptr<mcp::Client> Upstream::pick() {
     return nullptr;
 }
 
-mcp::Task<nlohmann::json> Upstream::request(std::string_view method, const nlohmann::json& params) {
+mcp::Task<nlohmann::json> Upstream::request(std::string_view method, const nlohmann::json& params,
+                                            const mcp::RequestOptions& options) {
     auto client = pick();
     if (!client) {
         throw mcp::McpError(mcp::constants::jsonrpc::g_CONNECTION_CLOSED,
@@ -405,7 +409,7 @@ mcp::Task<nlohmann::json> Upstream::request(std::string_view method, const nlohm
     // nlohmann_json before 3.12 cannot convert a const json to an optional implicitly.
     const std::optional<nlohmann::json> request_params(std::in_place, params);
     try {
-        co_return co_await client->send_request(method, request_params);
+        co_return co_await client->send_request(method, request_params, options);
     } catch (const mcp::McpError& error) {
         // A client whose read loop stopped stays closed: rebuild its session.
         if (error.code() == mcp::constants::jsonrpc::g_CONNECTION_CLOSED &&

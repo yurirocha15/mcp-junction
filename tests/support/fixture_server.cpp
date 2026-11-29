@@ -1,6 +1,7 @@
 #include "fixture_server.hpp"
 
 #include <mcp/core/async.hpp>
+#include <mcp/protocol/completion.hpp>
 #include <mcp/protocol/elicitation.hpp>
 #include <mcp/protocol/sampling.hpp>
 #include <mcp/server/http_run_options.hpp>
@@ -15,6 +16,8 @@
 #include <cstdlib>
 #include <fstream>
 #include <stdexcept>
+#include <string_view>
+#include <variant>
 #include <vector>
 
 extern char** environ;  // NOLINT(readability-redundant-declaration)
@@ -72,13 +75,22 @@ void add_fixture_features(mcp::Server& server, std::shared_ptr<FixtureState> sta
                         });
     server.add_raw_tool(
         make_tool("slow", {{"ms", {{"type", "integer"}}}}),
-        [state](mcp::Context&, const nlohmann::json& args) -> mcp::Task<nlohmann::json> {
+        [state](mcp::Context& context, const nlohmann::json& args) -> mcp::Task<nlohmann::json> {
             const auto ms = args.value("ms", std::int64_t{100});
             state->slow_started.fetch_add(1);
             auto executor = co_await boost::asio::this_coro::executor;
             boost::asio::steady_timer timer(executor);
-            timer.expires_after(std::chrono::milliseconds(ms));
-            co_await timer.async_wait(boost::asio::use_awaitable);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+            // Waits in short steps, so a cancelled call ends early.
+            while (std::chrono::steady_clock::now() < deadline) {
+                if (context.is_cancelled()) {
+                    state->slow_cancelled.fetch_add(1);
+                    co_return text_result("cancelled");
+                }
+                timer.expires_after(std::min<std::chrono::steady_clock::duration>(
+                    std::chrono::milliseconds(10), deadline - std::chrono::steady_clock::now()));
+                co_await timer.async_wait(boost::asio::use_awaitable);
+            }
             co_return text_result("done");
         });
     const std::string count_file = options.count_file;
@@ -186,6 +198,24 @@ void add_fixture_features(mcp::Server& server, std::shared_ptr<FixtureState> sta
     }
     if (!options.prompts_and_resources) {
         return;
+    }
+    if (options.completions) {
+        server.set_completion_provider(
+            [state](const mcp::CompleteParams& params) -> mcp::Task<mcp::CompleteResult> {
+                state->completions.fetch_add(1);
+                mcp::CompleteResult result;
+                const auto* prompt = std::get_if<mcp::PromptReference>(&params.ref);
+                if (prompt != nullptr && prompt->name == "greet" && params.argument.name == "name") {
+                    for (const char* name : {"albert", "alice", "bob"}) {
+                        if (std::string_view(name).rfind(params.argument.value, 0) == 0) {
+                            result.completion.values.emplace_back(name);
+                        }
+                    }
+                    result.completion.total =
+                        static_cast<std::int64_t>(result.completion.values.size());
+                }
+                co_return result;
+            });
     }
     {
         nlohmann::json prompt = {{"name", "greet"},

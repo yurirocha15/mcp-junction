@@ -17,9 +17,10 @@ namespace junction {
 enum class Method : std::uint8_t {
     eToolsCall,
     ePromptsGet,
-    eResourcesRead
+    eResourcesRead,
+    eCompletion
 };
-inline constexpr std::size_t g_METHOD_COUNT = 3;
+inline constexpr std::size_t g_METHOD_COUNT = 4;
 
 /// How a forwarded call ended.
 enum class Outcome : std::uint8_t {
@@ -30,8 +31,9 @@ enum class Outcome : std::uint8_t {
     eBusy,           ///< Refused before reaching the upstream: too many calls in flight.
     eTooLarge,       ///< The upstream's answer was larger than the gateway takes.
     eShuttingDown,   ///< Refused before reaching the upstream: the gateway is stopping.
+    eCancelled,      ///< The client cancelled the call, and the gateway cancelled it upstream.
 };
-inline constexpr std::size_t g_OUTCOME_COUNT = 7;
+inline constexpr std::size_t g_OUTCOME_COUNT = 8;
 
 /// Why the gateway refused or failed a call itself.
 enum class Rejection : std::uint8_t {

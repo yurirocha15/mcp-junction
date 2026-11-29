@@ -12,3 +12,4 @@ All notable changes to this project are documented in this file. The format foll
 - Limits on calls in progress and result size, with a memory budget check at start, so the gateway refuses work it cannot hold.
 - Supervision of the servers: restarts with backoff, and a circuit breaker for HTTP servers.
 - Prometheus metrics, liveness and readiness on an admin endpoint, and JSON log lines.
+- Completion of prompt arguments, and cancellation of a call passed on to the server answering it.

@@ -67,7 +67,11 @@ class Upstream : public std::enable_shared_from_this<Upstream> {
     /// Sends @p method to the next session that is up, and returns the result. Throws McpError
     /// as Client::send_request() does, with mcp::constants::jsonrpc::g_CONNECTION_CLOSED when no
     /// session is up.
-    mcp::Task<nlohmann::json> request(std::string_view method, const nlohmann::json& params);
+    mcp::Task<nlohmann::json> request(std::string_view method, const nlohmann::json& params,
+                                      const mcp::RequestOptions& options = {});
+
+    /// Whether the upstream declared the completions capability when it last connected.
+    [[nodiscard]] bool completes() const { return completes_.load(std::memory_order_relaxed); }
 
     /// Whether calls go to the upstream: a session is up and the circuit is closed.
     [[nodiscard]] bool available() const;
@@ -114,6 +118,7 @@ class Upstream : public std::enable_shared_from_this<Upstream> {
     std::atomic<std::size_t> next_{0};
     std::atomic<bool> closing_{false};
     std::atomic<std::int64_t> running_children_{0};
+    std::atomic<bool> completes_{false};
     /// The fingerprint of the catalog read at start, to tell a changed catalog after a rebuild.
     std::vector<std::string> fingerprint_;
     std::mutex fingerprint_mutex_;

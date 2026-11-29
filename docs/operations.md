@@ -35,10 +35,12 @@ A failed `tools/call` returns a result with `isError: true` whose text starts wi
 | `upstream busy` | A limit on calls in progress was reached. The gateway refuses the call instead of queueing it. |
 | `upstream result too large` | The answer was larger than `max_result_bytes` plus 64 KiB. |
 | `shutting down` | The call arrived as the gateway began to shut down, before it was sent to the server. |
+| `cancelled` | The client cancelled the call. The client does not read this result. |
 
-A failed `prompts/get` or `resources/read` returns JSON-RPC error -32603. An unknown tool or
-prompt name returns -32602. An unknown resource URI returns -32602 to clients of revision
-2026-07-28 and -32002 to clients of earlier revisions.
+A failed `prompts/get`, `resources/read` or `completion/complete` returns JSON-RPC error -32603, as
+does completion for a prompt the gateway does not list. An unknown tool or prompt name returns
+-32602. An unknown resource URI returns -32602 to clients of revision 2026-07-28 and -32002 to
+clients of earlier revisions.
 
 A launched server that sends a message larger than the limit is stopped and started again, and
 its calls in progress fail as `upstream unavailable`.
@@ -47,6 +49,17 @@ Results pass through as the server sent them, except that the gateway removes th
 describe the server itself (`serverInfo` in `_meta`, `resultType`, `cacheScope`, `ttlMs`), maps
 resource URIs to `mcpj://` URIs and replaces configured secrets with `[redacted]`. Lists and
 `resources/read` results tell clients not to cache them.
+
+## Cancellation and completion
+
+A client cancels a call with `notifications/cancelled`, or, in revision 2026-07-28, by closing
+the call's response stream. The gateway checks the calls in progress every 25 milliseconds,
+cancels a cancelled one at its server, and counts it with the outcome `cancelled`.
+
+`completion/complete` for a listed prompt goes to the server that serves it, under the server's
+own prompt name. A server that does not declare completions gets no request, and the answer
+lists no values. A reference to a resource template lists no values either, since the gateway
+serves no templates.
 
 ## Admin endpoint
 
@@ -62,7 +75,7 @@ The endpoint answers `GET` and `HEAD` only.
 
 | Metric | Labels | Meaning |
 |---|---|---|
-| `junction_calls_total` | `upstream`, `method`, `outcome` | Calls forwarded, by how they ended: `ok`, `upstream_error`, `unavailable`, `timeout`, `busy`, `too_large`, `shutting_down`. |
+| `junction_calls_total` | `upstream`, `method`, `outcome` | Calls forwarded, by how they ended: `ok`, `upstream_error`, `unavailable`, `timeout`, `busy`, `too_large`, `shutting_down`, `cancelled`. |
 | `junction_call_seconds` | `upstream`, `part` | Histogram of call durations: the whole call (`part="total"`) and the wait for the server (`part="upstream"`). |
 | `junction_upstream_up` | `upstream` | 1 while the server is available. |
 | `junction_catalog_items` | `upstream` | Tools, prompts and resources the gateway serves for the server. |

@@ -1,6 +1,10 @@
 #include "test_helpers.hpp"
 
+#include <mcp/client/cancellation_token.hpp>
 #include <mcp/client/error.hpp>
+#include <mcp/client/request_options.hpp>
+#include <mcp/core/constants.hpp>
+#include <mcp/protocol/completion.hpp>
 
 #include <gtest/gtest.h>
 
@@ -401,6 +405,99 @@ TEST(PromptsAndResources, ForwardedAndMapped) {
             EXPECT_EQ(error.data()->value("uri", ""), "mcpj://web/missing");
         }
     }
+}
+
+TEST(Cancellation, ClientCancelReachesTheUpstreamInEveryEraPair) {
+    HttpFixture upstream;
+    GatewayRunner runner(test_config({{"mod", http_upstream(upstream.url(), "modern")},
+                                      {"leg", http_upstream(upstream.url(), "legacy")}}));
+    std::uint64_t cancelled = 0;
+    for (const bool downstream_modern : {true, false}) {
+        auto client = connect_client(runner.url(), downstream_modern);
+        for (const std::string id : {"mod", "leg"}) {
+            SCOPED_TRACE(id +
+                         (downstream_modern ? " from a 2026-07-28 client" : " from a legacy client"));
+            const auto started = upstream.state().slow_started.load();
+            mcp::CancellationToken token;
+            mcp::RequestOptions options;
+            options.cancellation = token;
+            auto call = std::async(std::launch::async, [&client, &id, &options] {
+                try {
+                    client->sync().call_tool(id + "__slow", {{"ms", 10000}}, options);
+                    return 0;
+                } catch (const mcp::McpError& error) {
+                    return error.code();
+                }
+            });
+            ASSERT_TRUE(GatewayRunner::wait_for(
+                [&] { return upstream.state().slow_started.load() > started; }));
+            const auto cancelled_at = std::chrono::steady_clock::now();
+            token.cancel();
+            EXPECT_EQ(call.get(), mcp::constants::jsonrpc::g_REQUEST_CANCELLED);
+            ++cancelled;
+            // The upstream sees the cancellation within the sweep, not when the call would end.
+            EXPECT_TRUE(GatewayRunner::wait_for(
+                [&] { return upstream.state().slow_cancelled.load() == cancelled; },
+                std::chrono::seconds(3)));
+            EXPECT_LT(std::chrono::steady_clock::now() - cancelled_at, std::chrono::seconds(3));
+        }
+    }
+    EXPECT_TRUE(GatewayRunner::wait_for([&] {
+        auto& metrics = runner.gateway().metrics();
+        return metrics.upstream("mod").calls_of(Method::eToolsCall, Outcome::eCancelled) == 2 &&
+               metrics.upstream("leg").calls_of(Method::eToolsCall, Outcome::eCancelled) == 2;
+    }));
+    // A call that is not cancelled still completes.
+    auto client = connect_client(runner.url(), true);
+    EXPECT_EQ(call_tool(*client, "mod__slow", {{"ms", 50}}).text, "done");
+}
+
+TEST(Completion, ForwardsPromptCompletionsWithTheUpstreamName) {
+    HttpFixture upstream;
+    FixtureOptions silent;
+    silent.completions = false;
+    HttpFixture without(silent);
+    GatewayRunner runner(test_config({{"mod", http_upstream(upstream.url(), "modern")},
+                                      {"leg", http_upstream(upstream.url(), "legacy")},
+                                      {"quiet", http_upstream(without.url(), "modern")}}));
+    for (const bool downstream_modern : {true, false}) {
+        auto client = connect_client(runner.url(), downstream_modern);
+        for (const std::string id : {"mod", "leg"}) {
+            SCOPED_TRACE(id);
+            mcp::CompleteParams params;
+            params.ref = mcp::PromptReference{"ref/prompt", id + "__greet"};
+            params.argument = {"name", "al"};
+            const auto result = client->sync().complete(params);
+            EXPECT_EQ(result.completion.values, (std::vector<std::string>{"albert", "alice"}));
+            EXPECT_EQ(result.completion.total, 2);
+        }
+        // An upstream that does not complete gets no request and gives no values.
+        mcp::CompleteParams quiet;
+        quiet.ref = mcp::PromptReference{"ref/prompt", "quiet__greet"};
+        quiet.argument = {"name", "al"};
+        EXPECT_TRUE(client->sync().complete(quiet).completion.values.empty());
+        // A resource template reference names nothing the gateway lists.
+        mcp::CompleteParams resource;
+        resource.ref = mcp::ResourceTemplateReference{"ref/resource", "mcpj://mod/x"};
+        resource.argument = {"path", "a"};
+        EXPECT_TRUE(client->sync().complete(resource).completion.values.empty());
+        // A prompt the gateway does not list fails; the SDK answers a completion handler's
+        // exception with -32603.
+        mcp::CompleteParams unknown;
+        unknown.ref = mcp::PromptReference{"ref/prompt", "mod__nothing"};
+        unknown.argument = {"name", "al"};
+        try {
+            (void)client->sync().complete(unknown);
+            ADD_FAILURE() << "an unknown prompt completed";
+        } catch (const mcp::McpError& error) {
+            EXPECT_EQ(error.code(), mcp::constants::jsonrpc::g_INTERNAL_ERROR);
+            EXPECT_NE(error.message().find("Unknown prompt"), std::string::npos) << error.message();
+        }
+    }
+    EXPECT_EQ(upstream.state().completions.load(), 4U);
+    EXPECT_EQ(without.state().completions.load(), 0U);
+    EXPECT_EQ(runner.gateway().metrics().upstream("mod").calls_of(Method::eCompletion, Outcome::eOk),
+              2U);
 }
 
 }  // namespace

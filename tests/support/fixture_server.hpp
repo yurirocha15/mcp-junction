@@ -22,6 +22,8 @@ struct FixtureOptions {
     std::size_t extra_tools = 0;
     /// List prompts and resources.
     bool prompts_and_resources = true;
+    /// Complete the `name` argument of the `greet` prompt; applies with prompts_and_resources.
+    bool completions = true;
     /// A file that gets one line per execution of the `count` tool; empty keeps the count in
     /// memory only.
     std::string count_file;
@@ -34,6 +36,9 @@ struct FixtureState {
     std::atomic<std::uint64_t> counted{0};
     std::atomic<std::uint64_t> echoes{0};
     std::atomic<std::uint64_t> slow_started{0};
+    /// `slow` calls that saw their cancellation and ended early.
+    std::atomic<std::uint64_t> slow_cancelled{0};
+    std::atomic<std::uint64_t> completions{0};
     std::atomic<std::uint64_t> annotated{0};
     std::atomic<std::uint64_t> reads{0};
 };
@@ -42,7 +47,7 @@ struct FixtureState {
 /// - tools `echo` {text}, `blob` {bytes}, `slow` {ms}, `count`, `env`, `crash`, `ask` {kind},
 ///   `log`, `sentinel`, `structured`, `annotated` {region, text} (with an `x-mcp-header`
 ///   annotation on `region`), `notify_changed`, `say_env` {name}, and `t0`... when asked;
-/// - prompts `greet` {name} and `broken`;
+/// - prompts `greet` {name} and `broken`, and completions for `greet`'s `name` argument;
 /// - resources `fixture://doc/readme`, `fixture://doc/parts` and `fixture://doc/broken`.
 void add_fixture_features(mcp::Server& server, std::shared_ptr<FixtureState> state,
                           const FixtureOptions& options);

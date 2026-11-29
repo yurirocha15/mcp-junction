@@ -7,9 +7,11 @@ on one Streamable HTTP endpoint. It is built on the
 
 ## What it does
 
-- Serves tools (`tools/list`, `tools/call`), prompts (`prompts/list`, `prompts/get`) and resources
-  (`resources/list`, `resources/read`) from every configured server. Clients may speak protocol
-  revision 2026-07-28 or any earlier revision back to 2024-11-05.
+- Serves tools (`tools/list`, `tools/call`), prompts (`prompts/list`, `prompts/get`, with
+  `completion/complete` for their arguments) and resources (`resources/list`, `resources/read`)
+  from every configured server. Clients may speak protocol revision 2026-07-28 or any earlier
+  revision back to 2024-11-05.
+- Passes a client's cancellation of a call on to the server answering it.
 - Reaches each server over standard input and output (the gateway launches it) or over plain
   `http://` Streamable HTTP. For each server it uses revision 2026-07-28, the earlier revisions or
   whichever the server offers.
@@ -32,11 +34,10 @@ willing to show to your clients' models.
 
 ## Not supported yet
 
-Completion, progress notifications, cancellation forwarding, configuration reload, a standard
-input and output endpoint for clients, client authentication, TLS on either side, credentials for
-HTTP servers, and live catalogs. A server's own requests to the client (elicitation, sampling,
-roots) get an error and are never passed on. Resource templates, subscriptions and the servers'
-log notifications are not passed on either.
+Progress notifications, configuration reload, a standard input and output endpoint for clients,
+client authentication, TLS on either side, credentials for HTTP servers, and live catalogs. A
+server's own requests to the client (elicitation, sampling, roots) get an error and are never passed
+on. Resource templates, subscriptions and the servers' log notifications are not passed on either.
 
 The gateway does not authenticate its clients. It listens on a loopback address unless the
 configuration asks for another address with `insecure_bind`.

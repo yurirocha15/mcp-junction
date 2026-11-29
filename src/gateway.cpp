@@ -14,6 +14,8 @@
 #include <mcp/transport/http_session_manager.hpp>
 #include <mcp/transport/transport.hpp>
 
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/detached.hpp>
 #include <boost/asio/redirect_error.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
@@ -26,6 +28,8 @@ namespace {
 
 constexpr std::size_t g_MAX_DETAIL_CHARS = 1000;
 constexpr std::chrono::milliseconds g_CHILD_POLL{10};
+/// How often the calls in flight are checked for a client's cancellation.
+constexpr std::chrono::milliseconds g_CANCEL_SWEEP{25};
 
 std::vector<std::string> upstream_ids(const Config& config) {
     std::vector<std::string> ids;
@@ -49,6 +53,7 @@ mcp::ServerCapabilities server_capabilities() {
     capabilities.tools = mcp::ServerCapabilities::ToolsCapability{};
     capabilities.prompts = mcp::ServerCapabilities::PromptsCapability{};
     capabilities.resources = mcp::ServerCapabilities::ResourcesCapability{};
+    capabilities.completions = nlohmann::json::object();
     return capabilities;
 }
 
@@ -81,6 +86,8 @@ nlohmann::json tool_error(const std::string& text) {
 
 bool is_failure(Outcome outcome) { return outcome != Outcome::eOk; }
 
+mcp::CompleteResult no_completions() { return {}; }
+
 }  // namespace
 
 /// What a registered handler forwards to.
@@ -90,7 +97,6 @@ struct Gateway::Route {
     std::string original;
     /// What the gateway lists.
     std::string listed;
-    Method method;
 };
 
 /// How a forwarded request ended; holds no std::string, so it may live in a coroutine frame.
@@ -98,6 +104,23 @@ struct Gateway::Forwarded {
     Outcome outcome = Outcome::eOk;
     nlohmann::json result;
     nlohmann::json detail;
+};
+
+/// Watches one call while it is upstream.
+class Gateway::WatchGuard {
+   public:
+    WatchGuard(Gateway& gateway, std::uint64_t call_id, const mcp::Context* context,
+               const mcp::CancellationToken& token)
+        : gateway_(gateway), call_id_(call_id) {
+        gateway_.watch(call_id_, context, token);
+    }
+    ~WatchGuard() { gateway_.unwatch(call_id_); }
+    WatchGuard(const WatchGuard&) = delete;
+    WatchGuard& operator=(const WatchGuard&) = delete;
+
+   private:
+    Gateway& gateway_;
+    std::uint64_t call_id_;
 };
 
 Gateway::Gateway(Config config, std::shared_ptr<Logger> logger, EnvLookup env)
@@ -124,6 +147,10 @@ Gateway::Gateway(Config config, std::shared_ptr<Logger> logger, EnvLookup env)
           mcp::CacheTarget::eResourcesRead}) {
         server_.set_cache_hints(target, hint);
     }
+    server_.set_completion_provider(
+        [this](const mcp::CompleteParams& params) -> mcp::Task<mcp::CompleteResult> {
+            return complete(params);
+        });
 }
 
 Gateway::~Gateway() = default;
@@ -196,6 +223,10 @@ mcp::Task<void> Gateway::start(mcp::Executor executor) {
         registered_.assign(upstreams_.size(), false);
         start_timer_ = timer;
     }
+    {
+        std::scoped_lock lock(watch_mutex_);
+        executor_ = executor;
+    }
     start_admin(executor);
     std::size_t round = 0;
     for (;;) {
@@ -257,12 +288,12 @@ void Gateway::register_catalog(const std::shared_ptr<Upstream>& upstream, Catalo
     };
     for (auto& entry : catalog.tools) {
         auto route = std::make_shared<const Route>(
-            Route{upstream, std::move(entry.original_name), entry.tool.name, Method::eToolsCall});
+            Route{upstream, std::move(entry.original_name), entry.tool.name});
         try {
             server_.add_raw_tool(
                 entry.tool,
-                [this, route](mcp::Context&, const nlohmann::json& arguments)
-                    -> mcp::Task<nlohmann::json> { return forward_tool(route, arguments); });
+                [this, route](mcp::Context& context, const nlohmann::json& arguments)
+                    -> mcp::Task<nlohmann::json> { return forward_tool(route, context, arguments); });
             ++registered;
         } catch (const std::exception& error) {
             refuse("tool", entry.tool.name, error);
@@ -270,13 +301,18 @@ void Gateway::register_catalog(const std::shared_ptr<Upstream>& upstream, Catalo
     }
     for (auto& entry : catalog.prompts) {
         auto route = std::make_shared<const Route>(
-            Route{upstream, std::move(entry.original_name), entry.prompt.name, Method::ePromptsGet});
+            Route{upstream, std::move(entry.original_name), entry.prompt.name});
         try {
             server_.add_prompt<nlohmann::json, nlohmann::json>(
                 entry.prompt,
-                [this, route](mcp::Context&, nlohmann::json params) -> mcp::Task<nlohmann::json> {
-                    return forward_prompt(route, std::move(params));
+                [this, route](mcp::Context& context,
+                              nlohmann::json params) -> mcp::Task<nlohmann::json> {
+                    return forward_prompt(route, context, std::move(params));
                 });
+            {
+                std::scoped_lock lock(state_mutex_);
+                prompt_routes_[route->listed] = route;
+            }
             ++registered;
         } catch (const std::exception& error) {
             refuse("prompt", entry.prompt.name, error);
@@ -284,12 +320,13 @@ void Gateway::register_catalog(const std::shared_ptr<Upstream>& upstream, Catalo
     }
     for (auto& entry : catalog.resources) {
         auto route = std::make_shared<const Route>(
-            Route{upstream, std::move(entry.original_uri), entry.resource.uri, Method::eResourcesRead});
+            Route{upstream, std::move(entry.original_uri), entry.resource.uri});
         try {
             server_.add_resource<nlohmann::json, nlohmann::json>(
                 entry.resource,
-                [this, route](mcp::Context&, nlohmann::json params) -> mcp::Task<nlohmann::json> {
-                    return forward_resource(route, std::move(params));
+                [this, route](mcp::Context& context,
+                              nlohmann::json params) -> mcp::Task<nlohmann::json> {
+                    return forward_resource(route, context, std::move(params));
                 });
             ++registered;
         } catch (const std::exception& error) {
@@ -305,8 +342,8 @@ void Gateway::register_catalog(const std::shared_ptr<Upstream>& upstream, Catalo
                                      {"excluded", upstream_metrics.catalog_excluded.load()}});
 }
 
-mcp::Task<Gateway::Forwarded> Gateway::forward(std::shared_ptr<const Route> route,
-                                               std::string_view method, nlohmann::json params) {
+mcp::Task<Gateway::Forwarded> Gateway::forward(std::shared_ptr<const Route> route, Method method,
+                                               nlohmann::json params, const mcp::Context* context) {
     const auto call_id = next_call_id_.fetch_add(1, std::memory_order_relaxed);
     const auto started = std::chrono::steady_clock::now();
     auto& upstream = *route->upstream;
@@ -332,10 +369,18 @@ mcp::Task<Gateway::Forwarded> Gateway::forward(std::shared_ptr<const Route> rout
         } else {
             const auto sent_at = std::chrono::steady_clock::now();
             sent = true;
+            mcp::RequestOptions options;
+            std::optional<WatchGuard> watching;
+            if (context != nullptr) {
+                options.cancellation.emplace();
+                watching.emplace(*this, call_id, context, *options.cancellation);
+            }
             try {
-                forwarded.result = co_await upstream.request(method, params);
+                forwarded.result = co_await upstream.request(method_label(method), params, options);
             } catch (const mcp::McpError& error) {
-                forwarded.outcome = classify(error);
+                forwarded.outcome = options.cancellation && options.cancellation->is_cancelled()
+                                        ? Outcome::eCancelled
+                                        : classify(error);
                 forwarded.detail = error.message();
             } catch (const std::exception& error) {
                 forwarded.outcome = Outcome::eUpstreamError;
@@ -356,7 +401,7 @@ mcp::Task<Gateway::Forwarded> Gateway::forward(std::shared_ptr<const Route> rout
         }
     }
     auto& upstream_metrics = upstream.metrics();
-    upstream_metrics.count(route->method, forwarded.outcome);
+    upstream_metrics.count(method, forwarded.outcome);
     upstream_metrics.total_seconds.observe(std::chrono::steady_clock::now() - started);
     if (sent) {
         upstream_metrics.upstream_seconds.observe(upstream_time);
@@ -381,7 +426,7 @@ mcp::Task<Gateway::Forwarded> Gateway::forward(std::shared_ptr<const Route> rout
         logger_->log(is_failure(forwarded.outcome) ? LogLevel::eWarn : LogLevel::eInfo, "call",
                      {{"request_id", call_id},
                       {"upstream", upstream.id()},
-                      {"method", method_label(route->method)},
+                      {"method", method_label(method)},
                       {"name", route->listed},
                       {"outcome", outcome_label(forwarded.outcome)},
                       {"duration_ms", duration}});
@@ -411,6 +456,10 @@ mcp::Task<Gateway::Forwarded> Gateway::forward(std::shared_ptr<const Route> rout
             case Outcome::eShuttingDown:
                 text = std::string(g_TEXT_SHUTTING_DOWN);
                 break;
+            case Outcome::eCancelled:
+                text = std::string(g_TEXT_CANCELLED);
+                forwarded.detail = nullptr;
+                break;
             case Outcome::eOk:
                 break;
         }
@@ -425,11 +474,12 @@ mcp::Task<Gateway::Forwarded> Gateway::forward(std::shared_ptr<const Route> rout
 }
 
 mcp::Task<nlohmann::json> Gateway::forward_tool(std::shared_ptr<const Route> route,
+                                                const mcp::Context& context,
                                                 const nlohmann::json& arguments) {
     nlohmann::json params = nlohmann::json::object();
     params["name"] = route->original;
     params["arguments"] = arguments;
-    Forwarded forwarded = co_await forward(route, "tools/call", std::move(params));
+    Forwarded forwarded = co_await forward(route, Method::eToolsCall, std::move(params), &context);
     if (is_failure(forwarded.outcome)) {
         co_return tool_error(forwarded.detail.get<std::string>());
     }
@@ -438,14 +488,15 @@ mcp::Task<nlohmann::json> Gateway::forward_tool(std::shared_ptr<const Route> rou
 }
 
 mcp::Task<nlohmann::json> Gateway::forward_prompt(std::shared_ptr<const Route> route,
-                                                  nlohmann::json params) {
+                                                  const mcp::Context& context, nlohmann::json params) {
     nlohmann::json upstream_params = nlohmann::json::object();
     upstream_params["name"] = route->original;
     const auto arguments = params.find("arguments");
     if (arguments != params.end() && !arguments->is_null()) {
         upstream_params["arguments"] = *arguments;
     }
-    Forwarded forwarded = co_await forward(route, "prompts/get", std::move(upstream_params));
+    Forwarded forwarded =
+        co_await forward(route, Method::ePromptsGet, std::move(upstream_params), &context);
     if (is_failure(forwarded.outcome)) {
         throw std::runtime_error(forwarded.detail.get<std::string>());
     }
@@ -454,17 +505,105 @@ mcp::Task<nlohmann::json> Gateway::forward_prompt(std::shared_ptr<const Route> r
 }
 
 mcp::Task<nlohmann::json> Gateway::forward_resource(std::shared_ptr<const Route> route,
+                                                    const mcp::Context& context,
                                                     nlohmann::json params) {
     (void)params;
     nlohmann::json upstream_params = nlohmann::json::object();
     upstream_params["uri"] = route->original;
-    Forwarded forwarded = co_await forward(route, "resources/read", std::move(upstream_params));
+    Forwarded forwarded =
+        co_await forward(route, Method::eResourcesRead, std::move(upstream_params), &context);
     if (is_failure(forwarded.outcome)) {
         throw std::runtime_error(forwarded.detail.get<std::string>());
     }
     sanitize_result(forwarded.result);
     map_content_uris(forwarded.result, route->upstream->id());
     co_return std::move(forwarded.result);
+}
+
+mcp::Task<mcp::CompleteResult> Gateway::complete(const mcp::CompleteParams& params) {
+    // Prompts are the only references the gateway lists; a resource template reference names
+    // nothing it serves.
+    const auto* prompt = std::get_if<mcp::PromptReference>(&params.ref);
+    if (prompt == nullptr) {
+        co_return no_completions();
+    }
+    std::shared_ptr<const Route> route;
+    {
+        std::scoped_lock lock(state_mutex_);
+        const auto found = prompt_routes_.find(prompt->name);
+        if (found != prompt_routes_.end()) {
+            route = found->second;
+        }
+    }
+    if (!route) {
+        throw std::runtime_error("Unknown prompt");
+    }
+    if (!route->upstream->completes()) {
+        co_return no_completions();
+    }
+    nlohmann::json upstream_params = params;
+    upstream_params["ref"]["name"] = route->original;
+    upstream_params.erase("_meta");
+    Forwarded forwarded =
+        co_await forward(route, Method::eCompletion, std::move(upstream_params), nullptr);
+    if (is_failure(forwarded.outcome)) {
+        throw std::runtime_error(forwarded.detail.get<std::string>());
+    }
+    const auto completion = forwarded.result.find("completion");
+    if (completion == forwarded.result.end() || !completion->is_object()) {
+        throw std::runtime_error(std::string(g_TEXT_UPSTREAM_ERROR) +
+                                 ": the upstream's completion result has no completion object");
+    }
+    mcp::CompleteResult result;
+    try {
+        result.completion = completion->get<mcp::CompletionResultDetails>();
+    } catch (const nlohmann::json::exception&) {
+        throw std::runtime_error(std::string(g_TEXT_UPSTREAM_ERROR) +
+                                 ": the upstream's completion result is malformed");
+    }
+    co_return result;
+}
+
+void Gateway::watch(std::uint64_t call_id, const mcp::Context* context,
+                    const mcp::CancellationToken& token) {
+    std::scoped_lock lock(watch_mutex_);
+    watched_.emplace(call_id, Watched{context, token});
+    if (!sweeping_ && executor_) {
+        sweeping_ = true;
+        boost::asio::co_spawn(executor_->get(), sweep_cancelled(), boost::asio::detached);
+    }
+}
+
+void Gateway::unwatch(std::uint64_t call_id) {
+    std::scoped_lock lock(watch_mutex_);
+    watched_.erase(call_id);
+}
+
+mcp::Task<void> Gateway::sweep_cancelled() {
+    auto executor = co_await boost::asio::this_coro::executor;
+    boost::asio::steady_timer timer(executor);
+    for (;;) {
+        timer.expires_after(g_CANCEL_SWEEP);
+        boost::system::error_code ignored;
+        co_await timer.async_wait(boost::asio::redirect_error(boost::asio::use_awaitable, ignored));
+        std::vector<mcp::CancellationToken> cancelled;
+        {
+            std::scoped_lock lock(watch_mutex_);
+            if (watched_.empty()) {
+                sweeping_ = false;
+                co_return;
+            }
+            for (const auto& [id, watched] : watched_) {
+                if (watched.context->is_cancelled() && !watched.token.is_cancelled()) {
+                    cancelled.push_back(watched.token);
+                }
+            }
+        }
+        // cancel() tells the upstream, so it runs outside the lock.
+        for (const auto& token : cancelled) {
+            token.cancel("cancelled by the client");
+        }
+    }
 }
 
 void Gateway::begin_drain() {

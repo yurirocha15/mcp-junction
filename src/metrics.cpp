@@ -44,6 +44,8 @@ std::string_view method_label(Method method) {
             return "prompts/get";
         case Method::eResourcesRead:
             return "resources/read";
+        case Method::eCompletion:
+            return "completion/complete";
     }
     return "tools/call";
 }
@@ -64,6 +66,8 @@ std::string_view outcome_label(Outcome outcome) {
             return "too_large";
         case Outcome::eShuttingDown:
             return "shutting_down";
+        case Outcome::eCancelled:
+            return "cancelled";
     }
     return "ok";
 }

@@ -4,8 +4,11 @@
 #include "config.hpp"
 #include "metrics.hpp"
 
+#include <mcp/client/cancellation_token.hpp>
 #include <mcp/core/async.hpp>
+#include <mcp/core/context.hpp>
 #include <mcp/core/executor.hpp>
+#include <mcp/protocol/completion.hpp>
 #include <mcp/server/server.hpp>
 
 #include <boost/asio/steady_timer.hpp>
@@ -16,7 +19,9 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace junction {
@@ -33,6 +38,7 @@ inline constexpr std::string_view g_TEXT_TIMED_OUT = "upstream timed out";
 inline constexpr std::string_view g_TEXT_BUSY = "upstream busy";
 inline constexpr std::string_view g_TEXT_TOO_LARGE = "upstream result too large";
 inline constexpr std::string_view g_TEXT_SHUTTING_DOWN = "shutting down";
+inline constexpr std::string_view g_TEXT_CANCELLED = "cancelled";
 
 /// The gateway: one MCP server whose tools, prompts and resources are those of its upstreams,
 /// served over Streamable HTTP in every protocol revision the SDK serves.
@@ -68,6 +74,12 @@ class Gateway {
    private:
     struct Route;
     struct Forwarded;
+    class WatchGuard;
+    /// A call in flight upstream for a client request, and the token that cancels it.
+    struct Watched {
+        const mcp::Context* context;
+        mcp::CancellationToken token;
+    };
 
     mcp::Task<void> start(mcp::Executor executor);
     void begin_drain();
@@ -75,13 +87,25 @@ class Gateway {
     void register_catalog(const std::shared_ptr<Upstream>& upstream, Catalog& catalog);
     void start_admin(const mcp::Executor& executor);
 
-    mcp::Task<Forwarded> forward(std::shared_ptr<const Route> route, std::string_view method,
-                                 nlohmann::json params);
+    /// Sends @p method to the route's upstream. A call made for a client request passes that
+    /// request's @p context, so the client cancelling it cancels the upstream call.
+    mcp::Task<Forwarded> forward(std::shared_ptr<const Route> route, Method method,
+                                 nlohmann::json params, const mcp::Context* context);
     mcp::Task<nlohmann::json> forward_tool(std::shared_ptr<const Route> route,
+                                           const mcp::Context& context,
                                            const nlohmann::json& arguments);
-    mcp::Task<nlohmann::json> forward_prompt(std::shared_ptr<const Route> route, nlohmann::json params);
+    mcp::Task<nlohmann::json> forward_prompt(std::shared_ptr<const Route> route,
+                                             const mcp::Context& context, nlohmann::json params);
     mcp::Task<nlohmann::json> forward_resource(std::shared_ptr<const Route> route,
-                                               nlohmann::json params);
+                                               const mcp::Context& context, nlohmann::json params);
+    mcp::Task<mcp::CompleteResult> complete(const mcp::CompleteParams& params);
+
+    /// Starts watching @p context while its call is upstream; see sweep_cancelled().
+    void watch(std::uint64_t call_id, const mcp::Context* context, const mcp::CancellationToken& token);
+    void unwatch(std::uint64_t call_id);
+    /// Cancels, every few milliseconds, the upstream calls whose client request was cancelled,
+    /// and ends when no call is watched.
+    mcp::Task<void> sweep_cancelled();
 
     Config config_;
     std::shared_ptr<Logger> logger_;
@@ -100,6 +124,12 @@ class Gateway {
     /// ends with the event loop; shutdown() only cancels it.
     std::weak_ptr<boost::asio::steady_timer> start_timer_;
     mutable std::mutex state_mutex_;
+    /// The prompts each listed prompt name forwards to, for completion requests.
+    std::unordered_map<std::string, std::shared_ptr<const Route>> prompt_routes_;
+    std::optional<mcp::Executor> executor_;
+    std::mutex watch_mutex_;
+    std::unordered_map<std::uint64_t, Watched> watched_;
+    bool sweeping_ = false;
     mcp::Server server_;
 };
 
