@@ -48,7 +48,9 @@ TLS and client tokens, or with `insecure_bind`.
 
 The gateway needs a C++20 compiler, CMake 3.20 or later, Boost 1.74 to 1.90, nlohmann_json
 3.10.5 or later and OpenSSL 3. CI builds it with GCC on Ubuntu 22.04 and 24.04 and with Apple
-Clang on macOS. CMake fetches the SDK at the commit `CMakeLists.txt` names.
+Clang on macOS. CMake fetches the SDK at the commit `CMakeLists.txt` names and, on Linux,
+mimalloc 3.7.1, which the gateway program allocates its memory with;
+`-DMCP_JUNCTION_MIMALLOC=OFF` keeps the C library's allocator.
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release

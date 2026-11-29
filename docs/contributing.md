@@ -14,7 +14,7 @@ The tests carry labels, so `ctest -L <label>` runs one group: `unit`, `integrati
 
 `-DMCP_JUNCTION_SANITIZE=ON` builds with AddressSanitizer and UndefinedBehaviorSanitizer, and
 `-DMCP_JUNCTION_TSAN=ON` with ThreadSanitizer. Sanitizer builds skip the memory bounds, since the
-sanitizers keep freed memory aside.
+sanitizers keep freed memory aside, and use the sanitizers' allocator in place of mimalloc.
 
 The benchmark and its scripts are described in [`bench/README.md`](../bench/README.md);
 `python3 -m pytest bench/tests -q` tests the scripts without starting a container.

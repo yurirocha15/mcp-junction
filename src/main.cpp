@@ -5,6 +5,10 @@
 
 #include <junction/version.hpp>
 
+#if MCP_JUNCTION_MIMALLOC
+#include <mimalloc.h>
+#endif
+
 #include <exception>
 #include <iostream>
 #include <memory>
@@ -29,6 +33,11 @@ constexpr std::string_view g_USAGE =
 }  // namespace
 
 int main(int argc, char** argv) {
+#if MCP_JUNCTION_MIMALLOC
+    // Memory the gateway frees goes back to the system at once, so its resident size follows what
+    // it holds. MIMALLOC_PURGE_DELAY in the environment still takes precedence.
+    mi_option_set_default(mi_option_purge_delay, 0);
+#endif
     std::string config_path;
     bool check_only = false;
     bool stdio = false;

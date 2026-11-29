@@ -15,4 +15,5 @@ All notable changes to this project are documented in this file. The format foll
 - Completion of prompt arguments, and cancellation of a call passed on to the server answering it.
 - HTTPS on both sides, client certificates, bearer tokens for clients and for HTTP servers.
 - `--stdio` serves one client over standard input and output instead of HTTP.
+- On Linux the gateway program allocates memory with mimalloc; `-DMCP_JUNCTION_MIMALLOC=OFF` keeps the C library's allocator.
 - A benchmark of the gateway against direct access, agentgateway and docker/mcp-gateway, in `bench/`.

@@ -21,6 +21,21 @@ endif()
 option(MCP_JUNCTION_BUILD_TESTS "Build the tests" ${PROJECT_IS_TOP_LEVEL})
 option(MCP_JUNCTION_SANITIZE "Build with AddressSanitizer and UBSan" OFF)
 option(MCP_JUNCTION_TSAN "Build with ThreadSanitizer" OFF)
+# A forwarded call allocates a few hundred times, and mimalloc allocates and
+# frees in fewer instructions than the C library. Sanitizers bring their own
+# allocator, and on macOS the system allocator stays in place.
+if(APPLE
+   OR WIN32
+   OR MCP_JUNCTION_SANITIZE
+   OR MCP_JUNCTION_TSAN)
+  set(_junction_mimalloc_default OFF)
+else()
+  set(_junction_mimalloc_default ON)
+endif()
+option(
+  MCP_JUNCTION_MIMALLOC
+  "Link the gateway program with mimalloc in place of the C library's allocator"
+  ${_junction_mimalloc_default})
 option(MCP_JUNCTION_BUILD_BENCH "Build the benchmark's upstream server" OFF)
 option(MCP_JUNCTION_BENCH_STATIC
        "Link the benchmark's upstream server statically, C library included"
@@ -68,6 +83,35 @@ FetchContent_MakeAvailable(mcp-cpp-sdk)
 unset(BUILD_TESTING)
 unset(BUILD_EXAMPLES)
 
+if(MCP_JUNCTION_MIMALLOC)
+  if(POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)
+  endif()
+  # The program links the object library, which overrides malloc, free and
+  # operator new and delete. The static library is built as well: the object
+  # library's copy step depends on it.
+  set(MI_BUILD_SHARED
+      OFF
+      CACHE BOOL "" FORCE)
+  set(MI_BUILD_OBJECT
+      ON
+      CACHE BOOL "" FORCE)
+  set(MI_BUILD_TESTS
+      OFF
+      CACHE BOOL "" FORCE)
+  # Arena memory is committed as it is used rather than when it is reserved.
+  set(MI_EXTRA_CPPDEFS
+      "MI_DEFAULT_ARENA_EAGER_COMMIT=0"
+      CACHE STRING "" FORCE)
+  FetchContent_Declare(
+    mimalloc
+    URL https://github.com/microsoft/mimalloc/archive/refs/tags/v3.7.1.tar.gz
+    URL_HASH
+      SHA256=8bc9f820eaf3dad3509d7930d80c40512bc51e04989641f892ee64c46b7ab0d8)
+  FetchContent_MakeAvailable(mimalloc)
+  find_package(Threads REQUIRED)
+endif()
+
 configure_file(
   src/version.hpp.in
   "${CMAKE_CURRENT_BINARY_DIR}/generated/junction/version.hpp" @ONLY)
@@ -104,6 +148,14 @@ endif()
 
 add_executable(mcp-junction src/main.cpp)
 target_link_libraries(mcp-junction PRIVATE mcp-junction-core)
+if(MCP_JUNCTION_MIMALLOC)
+  target_sources(mcp-junction PRIVATE $<TARGET_OBJECTS:mimalloc-obj>)
+  target_include_directories(
+    mcp-junction
+    PRIVATE $<TARGET_PROPERTY:mimalloc-obj,INTERFACE_INCLUDE_DIRECTORIES>)
+  target_compile_definitions(mcp-junction PRIVATE MCP_JUNCTION_MIMALLOC=1)
+  target_link_libraries(mcp-junction PRIVATE Threads::Threads)
+endif()
 
 include(GNUInstallDirs)
 install(TARGETS mcp-junction RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
