@@ -13,8 +13,9 @@ on one Streamable HTTP endpoint. It is built on the
   revision back to 2024-11-05.
 - Passes a client's cancellation of a call on to the server answering it.
 - Reaches each server over standard input and output (the gateway launches it) or over
-  Streamable HTTP, plain or with TLS, sending a bearer token when configured. For each server it
-  uses revision 2026-07-28, the earlier revisions or whichever the server offers.
+  Streamable HTTP, plain or with TLS, sending a bearer token or an OAuth token it obtains with
+  the client credentials grant. For each server it uses revision 2026-07-28, the earlier
+  revisions or whichever the server offers.
 - Serves clients over plain HTTP or HTTPS, with optional client certificates, and can require a
   bearer token from a list of configured tokens. With `--stdio` it serves one client over
   standard input and output instead, for clients that launch their servers.
@@ -38,8 +39,8 @@ willing to show to your clients' models.
 
 ## Not supported yet
 
-Progress notifications, OAuth for clients and servers, and live catalogs. A server's own requests
-to the client (elicitation, sampling, roots) get an error and are never passed on. Resource
+Progress notifications, OAuth for clients, and live catalogs. A server's own requests to the
+client (elicitation, sampling, roots) get an error and are never passed on. Resource
 subscriptions and the servers' log notifications are not passed on either.
 
 The gateway listens on a loopback address unless the configuration sets another one with both

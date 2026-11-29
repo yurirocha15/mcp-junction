@@ -127,7 +127,29 @@ Only for an HTTP server:
 | Key | Default | Meaning |
 |---|---|---|
 | `bearer_token` | | Sent as `Authorization: Bearer` on every request to the server. It names a secret like the values of `env`. An `http://` URL takes a token only when its host is a loopback address. |
+| `oauth` | | OAuth for a server that asks for a token, below. Not with `bearer_token`; an `http://` URL takes it only when its host is a loopback address. |
 | `tls` | | Certificate settings of an `https://` server, below. Without them the server's certificate must chain to an authority the system trusts. |
+
+### `upstreams.<id>.oauth`
+
+The gateway obtains a token with the OAuth client credentials grant when the server answers
+`401`: it reads the server's protected resource metadata, finds the authorization server it
+names, and asks that server's token endpoint for a token for the server's URL. The sessions with
+the server share the token until it expires. The gateway declares the
+`io.modelcontextprotocol/oauth-client-credentials` extension to the server.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `client_id` | | The client id the authorization server registered for the gateway. Required. |
+| `client_secret` | | The client secret, sent with `client_secret_basic` or `client_secret_post`. A secret, as below. |
+| `private_key` | | A PEM private key, an RSA key of 2048 bits or more or an EC key on P-256, that signs a `private_key_jwt` assertion for each token request. A secret, as below. |
+| `key_id` | | Sent as `kid` in the assertions `private_key` signs. |
+| `method` | chosen | `"client_secret_basic"`, `"client_secret_post"` or `"private_key_jwt"`. Unset, the gateway chooses from its credentials and what the authorization server lists. |
+| `scope` | the server's | The scope to request. Unset, the gateway requests the scope of the server's challenge, or else every scope the server lists. |
+| `authorization_servers` | `[]` | Origins, such as `"https://auth.example.com"`, the gateway may fetch metadata and tokens from besides the server's own. It contacts no other. |
+
+An entry has either `client_secret` or `private_key`. The authorization servers are checked with
+the server's `tls` settings.
 
 ### `upstreams.<id>.tls`
 
@@ -143,7 +165,8 @@ Relative paths of certificate and key files are read from the configuration file
 
 ## Secrets
 
-A value in `env`, a `bearer_token` or a client token may name a secret instead of holding it:
+A value in `env`, a `bearer_token`, an `oauth` client secret or private key, or a client token
+may name a secret instead of holding it:
 
 - `${NAME}` is the gateway's environment variable `NAME`. The gateway does not start when it is
   unset.

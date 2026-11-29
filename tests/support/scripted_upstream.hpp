@@ -32,6 +32,16 @@ class ScriptedUpstream {
    public:
     using Responder = std::function<std::optional<ScriptedReply>(const nlohmann::json& message)>;
 
+    /// An HTTP request as it arrived, header names in lower case.
+    struct Request {
+        std::string method;
+        std::string target;
+        std::map<std::string, std::string> headers;
+        std::string body;
+    };
+    /// Answers a request before it is read as JSON-RPC, for a server that is not an MCP one.
+    using HttpResponder = std::function<std::optional<ScriptedReply>(const Request& request)>;
+
     explicit ScriptedUpstream(Responder responder = {});
     ~ScriptedUpstream();
 
@@ -45,6 +55,8 @@ class ScriptedUpstream {
 
     /// Sets what tools/list answers with by default.
     void set_tools(nlohmann::json tools);
+    /// Sets the responder that sees every request first; set it before the first request.
+    void set_http_responder(HttpResponder responder);
     /// Requests seen, by method.
     [[nodiscard]] std::uint64_t requests(const std::string& method) const;
 

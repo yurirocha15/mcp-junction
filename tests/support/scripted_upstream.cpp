@@ -16,6 +16,7 @@ using tcp = asio::ip::tcp;
 
 struct ScriptedUpstream::State {
     Responder responder;
+    HttpResponder http_responder;
     asio::io_context io;
     tcp::acceptor acceptor{io};
     std::atomic<bool> stopping{false};
@@ -69,8 +70,27 @@ struct ScriptedUpstream::State {
             }
             const auto& request = parser.get();
             ScriptedReply reply;
+            std::optional<ScriptedReply> raw;
+            HttpResponder http_responder;
+            {
+                std::scoped_lock lock(mutex);
+                http_responder = this->http_responder;
+            }
+            if (http_responder) {
+                Request seen;
+                seen.method = std::string(request.method_string());
+                seen.target = std::string(request.target());
+                for (const auto& field : request) {
+                    std::string name(field.name_string());
+                    std::transform(name.begin(), name.end(), name.begin(),
+                                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                    seen.headers[name] = std::string(field.value());
+                }
+                seen.body = request.body();
+                raw = http_responder(seen);
+            }
             try {
-                reply = answer(nlohmann::json::parse(request.body()));
+                reply = raw ? std::move(*raw) : answer(nlohmann::json::parse(request.body()));
             } catch (const std::exception& parse_error) {
                 reply.status = 400;
                 reply.body = parse_error.what();
@@ -151,6 +171,11 @@ ScriptedUpstream::~ScriptedUpstream() {
 void ScriptedUpstream::set_tools(nlohmann::json tools) {
     std::scoped_lock lock(state_->mutex);
     state_->tools = std::move(tools);
+}
+
+void ScriptedUpstream::set_http_responder(HttpResponder responder) {
+    std::scoped_lock lock(state_->mutex);
+    state_->http_responder = std::move(responder);
 }
 
 std::uint64_t ScriptedUpstream::requests(const std::string& method) const {

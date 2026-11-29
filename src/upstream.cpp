@@ -6,6 +6,8 @@
 
 #include <junction/version.hpp>
 
+#include <mcp/auth/client_credentials.hpp>
+#include <mcp/auth/token_store.hpp>
 #include <mcp/client/endpoint.hpp>
 #include <mcp/client/error.hpp>
 #include <mcp/core/constants.hpp>
@@ -77,6 +79,43 @@ mcp::Task<void> walk_list(std::shared_ptr<mcp::Client> client, std::string_view 
     }
 }
 
+/// The client credentials grant of @p upstream: its credentials, and the origins it may fetch
+/// metadata and tokens from, its own among them.
+mcp::auth::ClientCredentialsConfig oauth_settings(const UpstreamConfig& upstream,
+                                                  std::shared_ptr<const mcp::TlsClientContext> tls) {
+    const auto& oauth = *upstream.oauth;
+    mcp::auth::ClientCredentialsConfig settings;
+    settings.server_url = upstream.url;
+    settings.client.client_id = oauth.client_id;
+    if (!oauth.client_secret.empty()) {
+        settings.client.client_secret = oauth.client_secret;
+    }
+    if (!oauth.private_key.empty()) {
+        mcp::auth::PrivateKeyJwtConfig key;
+        key.private_key_pem = oauth.private_key;
+        if (!oauth.key_id.empty()) {
+            key.key_id = oauth.key_id;
+        }
+        settings.client.private_key_jwt = std::move(key);
+    }
+    if (!oauth.method.empty()) {
+        settings.client.method = oauth.method;
+    }
+    if (!oauth.scope.empty()) {
+        settings.scope = oauth.scope;
+    }
+    const auto authority = upstream.url.find("://") + 3;
+    settings.policy.allowed_origins.push_back(
+        upstream.url.substr(0, upstream.url.find_first_of("/?#", authority)));
+    for (const auto& origin : oauth.authorization_servers) {
+        settings.policy.allowed_origins.push_back(origin);
+    }
+    // The configuration allows an http:// server only on a loopback host.
+    settings.policy.allow_plain_http_loopback = upstream.url.rfind("http://", 0) == 0;
+    settings.tls = std::move(tls);
+    return settings;
+}
+
 }  // namespace
 
 std::chrono::milliseconds restart_backoff(std::size_t attempt, std::chrono::milliseconds initial,
@@ -138,6 +177,7 @@ Upstream::Upstream(UpstreamConfig config, const Config& global, const mcp::Execu
       upstream_metrics_(&metrics.upstream(config_.id)),
       env_(std::move(env)),
       tls_(make_upstream_tls(global, config_)),
+      tokens_(config_.oauth ? std::make_shared<mcp::auth::InMemoryTokenStore>() : nullptr),
       limit_(config_.max_inflight),
       circuit_(global.circuit_failure_threshold, global.circuit_open_time) {
     for (std::size_t i = 0; i < config_.clients; ++i) {
@@ -230,6 +270,13 @@ std::shared_ptr<mcp::Client> Upstream::make_client(const std::shared_ptr<Session
                 }
             });
         };
+        if (config_.oauth) {
+            http.authenticator = [settings = oauth_settings(config_, tls_),
+                                  store = tokens_](const mcp::Executor& executor) {
+                return std::make_shared<mcp::auth::ClientCredentialsAuthenticator>(executor, store,
+                                                                                   settings);
+            };
+        }
         transport = mcp::Endpoint::http(config_.url, std::move(http)).make_transport(executor_);
     }
 
@@ -312,7 +359,15 @@ mcp::Task<Catalog> Upstream::open_session(std::shared_ptr<Session> session, bool
         bool has_prompts = false;
         bool has_resources = false;
         {
-            const auto connected = co_await client->connect("mcp-junction", g_VERSION);
+            // Held on the heap: a struct holding a std::string stays out of the coroutine frame.
+            auto info = std::make_shared<mcp::Implementation>();
+            info->name = "mcp-junction";
+            info->version = g_VERSION;
+            auto capabilities = std::make_shared<mcp::ClientCapabilities>();
+            if (config_.oauth) {
+                mcp::auth::declare_client_credentials_support(*capabilities);
+            }
+            const auto connected = co_await client->connect(*info, *capabilities);
             has_tools = connected.capabilities.tools.has_value();
             has_prompts = connected.capabilities.prompts.has_value();
             has_resources = connected.capabilities.resources.has_value();

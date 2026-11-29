@@ -22,6 +22,10 @@
 #include <string_view>
 #include <vector>
 
+namespace mcp::auth {
+class TokenStore;
+}  // namespace mcp::auth
+
 namespace junction {
 
 class Logger;
@@ -115,6 +119,8 @@ class Upstream : public std::enable_shared_from_this<Upstream> {
     EnvLookup env_;
     /// The TLS context of an https:// upstream with its own settings; null for the defaults.
     std::shared_ptr<const mcp::TlsClientContext> tls_;
+    /// The OAuth tokens the sessions share; null without OAuth.
+    std::shared_ptr<mcp::auth::TokenStore> tokens_;
     InFlightLimit limit_;
     CircuitBreaker circuit_;
     std::vector<std::shared_ptr<Session>> sessions_;

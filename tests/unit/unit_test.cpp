@@ -13,6 +13,7 @@
 
 #include <sys/stat.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -567,6 +568,63 @@ TEST(ConfigReload, ComparesKeyByKey) {
     EXPECT_EQ(
         restart_of([](nlohmann::json& d) { d["upstreams"]["more"] = {{"command", {"server-more"}}}; }),
         Keys{"upstreams.more"});
+}
+
+TEST(OAuthConfig, KeysAreCheckedAndSecretsKept) {
+    const auto env = fake_env({{"SECRET", "oauth-secret-value-0123"}});
+    const auto remote = [](nlohmann::json oauth, const std::string& url) {
+        return nlohmann::json{{"upstreams", {{"web", {{"url", url}, {"oauth", std::move(oauth)}}}}}};
+    };
+    const auto refused_key = [&env](const nlohmann::json& document) -> std::string {
+        try {
+            (void)parse_config(document, "/etc/junction/junction.json", env);
+        } catch (const ConfigError& error) {
+            return error.key();
+        }
+        return "accepted";
+    };
+    const nlohmann::json good = {{"client_id", "gateway"},
+                                 {"client_secret", "${SECRET}"},
+                                 {"authorization_servers", {"https://auth.example.com"}}};
+    const Config config = parse_config(remote(good, "https://mcp.example.com/mcp"), "a.json", env);
+    ASSERT_TRUE(config.upstreams[0].oauth);
+    EXPECT_EQ(config.upstreams[0].oauth->client_secret, "oauth-secret-value-0123");
+    EXPECT_NE(std::find(config.secrets.begin(), config.secrets.end(), "oauth-secret-value-0123"),
+              config.secrets.end());
+
+    const auto refused = [&](const std::function<void(nlohmann::json&)>& edit,
+                             const std::string& url = "https://mcp.example.com/mcp") {
+        auto oauth = good;
+        edit(oauth);
+        return refused_key(remote(oauth, url));
+    };
+    EXPECT_EQ(refused([](nlohmann::json&) {}, "http://127.0.0.1:9/mcp"), "accepted");
+    EXPECT_EQ(refused([](nlohmann::json&) {}, "http://mcp.example.com/mcp"), "upstreams.web.oauth");
+    EXPECT_EQ(refused([](nlohmann::json& o) { o.erase("client_id"); }),
+              "upstreams.web.oauth.client_id");
+    EXPECT_EQ(refused([](nlohmann::json& o) { o.erase("client_secret"); }), "upstreams.web.oauth");
+    EXPECT_EQ(refused([](nlohmann::json& o) { o["private_key"] = "not a key"; }),
+              "upstreams.web.oauth");
+    EXPECT_EQ(refused([](nlohmann::json& o) {
+                  o.erase("client_secret");
+                  o["private_key"] = "not a key";
+              }),
+              "upstreams.web.oauth.private_key");
+    EXPECT_EQ(refused([](nlohmann::json& o) { o["method"] = "private_key_jwt"; }),
+              "upstreams.web.oauth.method");
+    EXPECT_EQ(refused([](nlohmann::json& o) { o["method"] = "magic"; }), "upstreams.web.oauth.method");
+    EXPECT_EQ(refused([](nlohmann::json& o) { o["key_id"] = "k1"; }), "upstreams.web.oauth.key_id");
+    EXPECT_EQ(refused([](nlohmann::json& o) {
+                  o["authorization_servers"] = {"https://auth.example.com/tenant"};
+              }),
+              "upstreams.web.oauth.authorization_servers");
+    EXPECT_EQ(refused([](nlohmann::json& o) { o["audience"] = "x"; }), "upstreams.web.oauth.audience");
+
+    auto with_token = remote(good, "https://mcp.example.com/mcp");
+    with_token["upstreams"]["web"]["bearer_token"] = "a-bearer-token-0123456789";
+    EXPECT_EQ(refused_key(with_token), "upstreams.web.oauth");
+    EXPECT_EQ(refused_key({{"upstreams", {{"local", {{"command", {"server"}}, {"oauth", good}}}}}}),
+              "upstreams.local.oauth");
 }
 
 }  // namespace

@@ -5,6 +5,7 @@
 #include <mcp/protocol/elicitation.hpp>
 #include <mcp/protocol/sampling.hpp>
 #include <mcp/server/http_run_options.hpp>
+#include <mcp/transport/http_session_manager.hpp>
 #include <mcp/transport/tls.hpp>
 
 #include <boost/asio/steady_timer.hpp>
@@ -319,6 +320,13 @@ HttpFixture::HttpFixture(FixtureOptions options)
             if (!options.bearer_token.empty()) {
                 manager.set_bearer_token_validator(
                     [token = options.bearer_token](std::string_view sent) { return sent == token; });
+            }
+            if (!options.authorization_server.empty()) {
+                mcp::ProtectedResourceMetadataConfig metadata;
+                metadata.resource = std::string(tls_ ? "https" : "http") +
+                                    "://127.0.0.1:" + std::to_string(options.port) + "/mcp";
+                metadata.authorization_servers = {options.authorization_server};
+                manager.set_protected_resource_metadata(std::move(metadata));
             }
         };
         run.shutdown_timeout = std::chrono::seconds(5);

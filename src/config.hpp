@@ -52,6 +52,27 @@ struct UpstreamTls {
     bool operator==(const UpstreamTls&) const = default;
 };
 
+/// How the gateway obtains OAuth tokens for an HTTP server that asks for them: the client
+/// credentials grant, with a client secret or a private key that signs assertions.
+struct UpstreamOAuth {
+    std::string client_id;
+    /// Set when the gateway authenticates with a client secret.
+    std::string client_secret;
+    /// A PEM private key, set when the gateway authenticates with `private_key_jwt`.
+    std::string private_key;
+    /// The `kid` of the assertions the private key signs.
+    std::string key_id;
+    /// `client_secret_basic`, `client_secret_post` or `private_key_jwt`; empty chooses one from
+    /// the credentials and what the authorization server lists.
+    std::string method;
+    /// The scope to request; empty takes the server's challenge or its listed scopes.
+    std::string scope;
+    /// The origins, besides the server's own, that metadata and tokens may come from.
+    std::vector<std::string> authorization_servers;
+
+    bool operator==(const UpstreamOAuth&) const = default;
+};
+
 /// One upstream MCP server.
 struct UpstreamConfig {
     std::string id;
@@ -68,6 +89,8 @@ struct UpstreamConfig {
     std::string bearer_token;
     /// Certificate settings of an `https://` server; unset trusts the system's authorities.
     std::optional<UpstreamTls> tls;
+    /// OAuth for an HTTP server that asks for a token; unset sends none.
+    std::optional<UpstreamOAuth> oauth;
     UpstreamProtocol protocol = UpstreamProtocol::eAuto;
     /// The gateway is not ready while a required upstream is unavailable.
     bool required = true;

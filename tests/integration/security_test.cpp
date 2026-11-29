@@ -473,5 +473,186 @@ TEST(UpstreamCredentials, BearerTokenIsSentAndNeverLogged) {
     }
 }
 
+constexpr std::string_view g_BASE64 =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+std::string base64(std::string_view text) {
+    std::string out;
+    std::size_t i = 0;
+    for (; i + 2 < text.size(); i += 3) {
+        const auto n = (static_cast<unsigned char>(text[i]) << 16U) |
+                       (static_cast<unsigned char>(text[i + 1]) << 8U) |
+                       static_cast<unsigned char>(text[i + 2]);
+        out += {g_BASE64[(n >> 18U) & 63U], g_BASE64[(n >> 12U) & 63U], g_BASE64[(n >> 6U) & 63U],
+                g_BASE64[n & 63U]};
+    }
+    if (i + 1 == text.size()) {
+        const auto n = static_cast<unsigned char>(text[i]) << 16U;
+        out += {g_BASE64[(n >> 18U) & 63U], g_BASE64[(n >> 12U) & 63U], '=', '='};
+    } else if (i + 2 == text.size()) {
+        const auto n = (static_cast<unsigned char>(text[i]) << 16U) |
+                       (static_cast<unsigned char>(text[i + 1]) << 8U);
+        out += {g_BASE64[(n >> 18U) & 63U], g_BASE64[(n >> 12U) & 63U], g_BASE64[(n >> 6U) & 63U], '='};
+    }
+    return out;
+}
+
+std::string base64url_decode(std::string_view text) {
+    std::string out;
+    std::uint32_t buffer = 0;
+    int bits = 0;
+    for (const char c : text) {
+        const char standard = c == '-' ? '+' : c == '_' ? '/' : c;
+        const auto value = g_BASE64.find(standard);
+        if (value == std::string_view::npos) {
+            break;
+        }
+        buffer = (buffer << 6U) | static_cast<std::uint32_t>(value);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out.push_back(static_cast<char>((buffer >> static_cast<unsigned>(bits)) & 0xFFU));
+        }
+    }
+    return out;
+}
+
+/// The value of @p name in a form-encoded @p body; the tests send no characters that need decoding.
+std::string form_value(const std::string& body, const std::string& name) {
+    std::istringstream pairs(body);
+    std::string pair;
+    while (std::getline(pairs, pair, '&')) {
+        if (pair.rfind(name + "=", 0) == 0) {
+            return pair.substr(name.size() + 1);
+        }
+    }
+    return {};
+}
+
+/// An authorization server that issues @p token with the client credentials grant, and keeps
+/// the token requests it got.
+struct Authority {
+    explicit Authority(std::string token) : issued(std::move(token)) {
+        server.set_http_responder(
+            [this](const ScriptedUpstream::Request& request) -> std::optional<ScriptedReply> {
+                ScriptedReply reply;
+                if (request.method == "GET" &&
+                    request.target == "/.well-known/oauth-authorization-server") {
+                    reply.body = nlohmann::json{
+                        {"issuer", issuer()},
+                        {"token_endpoint", issuer() + "/token"},
+                        {"response_types_supported", {"code"}},
+                        {"grant_types_supported", {"client_credentials"}},
+                        {"token_endpoint_auth_methods_supported",
+                         {"client_secret_basic", "private_key_jwt"}},
+                        {"token_endpoint_auth_signing_alg_values_supported",
+                         {"ES256"}}}.dump();
+                    return reply;
+                }
+                if (request.method == "POST" && request.target == "/token") {
+                    {
+                        std::scoped_lock lock(mutex);
+                        requests.push_back(request);
+                    }
+                    reply.body =
+                        nlohmann::json{
+                            {"access_token", issued}, {"token_type", "Bearer"}, {"expires_in", 3600}}
+                            .dump();
+                    return reply;
+                }
+                reply.status = 404;
+                reply.body = "{}";
+                return reply;
+            });
+    }
+
+    [[nodiscard]] std::string issuer() const {
+        return "http://127.0.0.1:" + std::to_string(server.port());
+    }
+    [[nodiscard]] std::vector<ScriptedUpstream::Request> token_requests() {
+        std::scoped_lock lock(mutex);
+        return requests;
+    }
+
+    std::string issued;
+    std::mutex mutex;
+    std::vector<ScriptedUpstream::Request> requests;
+    // Last, so its threads end before what they use.
+    ScriptedUpstream server;
+};
+
+/// An HTTP fixture that accepts only @p authority's token and names it in its metadata.
+FixtureOptions protected_by(const Authority& authority) {
+    FixtureOptions options;
+    options.port = free_port();
+    options.bearer_token = authority.issued;
+    options.authorization_server = authority.issuer();
+    return options;
+}
+
+TEST(UpstreamOAuth, ClientSecretGrantIsRunAndItsTokenSent) {
+    const std::string secret = "oauth-client-secret-0123456789";
+    Authority authority("issued-access-token-0123456789");
+    HttpFixture upstream(protected_by(authority));
+    GatewayRunner runner(
+        test_config({{"web", http_upstream(upstream.url(), "modern",
+                                           {{"clients", 2},
+                                            {"oauth",
+                                             {{"client_id", "gateway"},
+                                              {"client_secret", "${OAUTH_SECRET}"},
+                                              {"authorization_servers", {authority.issuer()}}}}})}}),
+        true, [&](const std::string& name) -> std::optional<std::string> {
+            if (name == "OAUTH_SECRET") {
+                return secret;
+            }
+            return process_env(name);
+        });
+    for (const bool modern : {true, false}) {
+        auto client = connect_client(runner.url(), modern);
+        EXPECT_EQ(call_tool(*client, "web__echo", {{"text", "authorized"}}).text, "authorized");
+    }
+    const auto requests = authority.token_requests();
+    ASSERT_EQ(requests.size(), 1U) << "the sessions did not share the token";
+    EXPECT_EQ(requests[0].headers.at("authorization"), "Basic " + base64("gateway:" + secret));
+    EXPECT_EQ(form_value(requests[0].body, "grant_type"), "client_credentials");
+    EXPECT_FALSE(form_value(requests[0].body, "resource").empty()) << requests[0].body;
+    for (const auto& line : runner.logs()) {
+        EXPECT_EQ(line.find(secret), std::string::npos) << line;
+        EXPECT_EQ(line.find(authority.issued), std::string::npos) << line;
+    }
+}
+
+TEST(UpstreamOAuth, PrivateKeyAssertionNamesItsKey) {
+    const auto pki = make_test_pki(test_dir() + "/pki-oauth");
+    Authority authority("signed-access-token-0123456789");
+    HttpFixture upstream(protected_by(authority));
+    GatewayRunner runner(
+        test_config({{"web", http_upstream(upstream.url(), "modern",
+                                           {{"clients", 1},
+                                            {"oauth",
+                                             {{"client_id", "gateway"},
+                                              {"private_key", "file:" + pki.client_key},
+                                              {"key_id", "key-1"},
+                                              {"method", "private_key_jwt"},
+                                              {"scope", "tools"},
+                                              {"authorization_servers", {authority.issuer()}}}}})}}));
+    auto client = connect_client(runner.url(), true);
+    EXPECT_EQ(call_tool(*client, "web__echo", {{"text", "signed"}}).text, "signed");
+    const auto requests = authority.token_requests();
+    ASSERT_EQ(requests.size(), 1U);
+    EXPECT_EQ(requests[0].headers.count("authorization"), 0U);
+    EXPECT_EQ(form_value(requests[0].body, "scope"), "tools");
+    const std::string assertion = form_value(requests[0].body, "client_assertion");
+    ASSERT_NE(assertion.find('.'), std::string::npos) << requests[0].body;
+    const auto header =
+        nlohmann::json::parse(base64url_decode(assertion.substr(0, assertion.find('.'))));
+    EXPECT_EQ(header.value("kid", ""), "key-1");
+    EXPECT_EQ(header.value("alg", ""), "ES256");
+    const auto rest = assertion.substr(assertion.find('.') + 1);
+    const auto claims = nlohmann::json::parse(base64url_decode(rest.substr(0, rest.find('.'))));
+    EXPECT_EQ(claims.value("iss", ""), "gateway");
+    EXPECT_EQ(claims.value("sub", ""), "gateway");
+}
+
 }  // namespace
 }  // namespace junction::test

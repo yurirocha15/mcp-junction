@@ -2,6 +2,8 @@
 
 #include "naming.hpp"
 
+#include <mcp/auth/client_authentication.hpp>
+
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -345,12 +347,90 @@ UpstreamProtocol parse_protocol(const std::string& source, const std::string& ke
     throw ConfigError(source, key, "must be \"auto\", \"modern\" or \"legacy\"");
 }
 
+/// Whether @p origin is `http://` or `https://` and a host, with nothing after the authority.
+bool is_origin(std::string_view origin) {
+    const bool https = origin.rfind("https://", 0) == 0;
+    if (!https && origin.rfind("http://", 0) != 0) {
+        return false;
+    }
+    const auto authority = origin.substr(https ? 8 : 7);
+    return !authority.empty() && authority.find_first_of("/?#@") == std::string_view::npos;
+}
+
+UpstreamOAuth parse_oauth(const std::string& source, const std::string& key,
+                          const nlohmann::json& value, const EnvLookup& env,
+                          std::vector<std::string>& secrets) {
+    const Section section(source, value, key,
+                          {"client_id", "client_secret", "private_key", "key_id", "method", "scope",
+                           "authorization_servers"});
+    UpstreamOAuth oauth;
+    section.read("client_id", oauth.client_id);
+    if (oauth.client_id.empty()) {
+        throw ConfigError(source, section.key("client_id"), "is required");
+    }
+    const auto read_secret = [&](const char* name, std::string& out) {
+        std::string text;
+        section.read(name, text);
+        if (section.find(name) == nullptr) {
+            return;
+        }
+        out = resolve_value(source, section.key(name), text, env, secrets);
+        if (out.empty()) {
+            throw ConfigError(source, section.key(name), "is empty");
+        }
+        secrets.push_back(out);
+    };
+    read_secret("client_secret", oauth.client_secret);
+    read_secret("private_key", oauth.private_key);
+    if (oauth.client_secret.empty() == oauth.private_key.empty()) {
+        throw ConfigError(source, key,
+                          "needs either \"client_secret\" or \"private_key\", and not both");
+    }
+    section.read("key_id", oauth.key_id);
+    if (!oauth.key_id.empty() && oauth.private_key.empty()) {
+        throw ConfigError(source, section.key("key_id"), "applies only with \"private_key\"");
+    }
+    section.read("method", oauth.method);
+    if (!oauth.method.empty()) {
+        const bool secret_method =
+            oauth.method == "client_secret_basic" || oauth.method == "client_secret_post";
+        if (!secret_method && oauth.method != "private_key_jwt") {
+            throw ConfigError(source, section.key("method"),
+                              "must be \"client_secret_basic\", \"client_secret_post\" or "
+                              "\"private_key_jwt\"");
+        }
+        if (secret_method == oauth.client_secret.empty()) {
+            throw ConfigError(source, section.key("method"),
+                              secret_method ? "needs \"client_secret\"" : "needs \"private_key\"");
+        }
+    }
+    section.read("scope", oauth.scope);
+    section.read("authorization_servers", oauth.authorization_servers);
+    for (const auto& origin : oauth.authorization_servers) {
+        if (!is_origin(origin)) {
+            throw ConfigError(source, section.key("authorization_servers"),
+                              "must list origins such as \"https://auth.example.com\", without a path");
+        }
+    }
+    if (!oauth.private_key.empty()) {
+        mcp::auth::PrivateKeyJwtConfig key;
+        key.private_key_pem = oauth.private_key;
+        try {
+            (void)mcp::auth::choose_signing_algorithm(key, std::nullopt);
+        } catch (const std::exception&) {
+            throw ConfigError(source, section.key("private_key"),
+                              "is not an RSA key of 2048 bits or more, or a P-256 EC key, in PEM");
+        }
+    }
+    return oauth;
+}
+
 UpstreamConfig parse_upstream(const std::string& source, const std::string& id,
                               const nlohmann::json& value, const Config& config, const EnvLookup& env,
                               std::vector<std::string>& secrets) {
     const Section section(source, value, "upstreams." + id,
-                          {"command", "env", "cwd", "stderr", "url", "bearer_token", "tls", "protocol",
-                           "required", "max_restarts", "clients", "max_inflight"});
+                          {"command", "env", "cwd", "stderr", "url", "bearer_token", "oauth", "tls",
+                           "protocol", "required", "max_restarts", "clients", "max_inflight"});
     if (!is_valid_upstream_id(id)) {
         throw ConfigError(source, "upstreams." + id,
                           "an upstream id holds 1 to 32 characters from a-z, 0-9 and '-'");
@@ -366,7 +446,7 @@ UpstreamConfig parse_upstream(const std::string& source, const std::string& id,
         throw ConfigError(source, section.key("command"), "the program name is empty");
     }
     if (upstream.launched()) {
-        for (const char* key : {"bearer_token", "tls"}) {
+        for (const char* key : {"bearer_token", "oauth", "tls"}) {
             if (section.find(key) != nullptr) {
                 throw ConfigError(source, section.key(key), "applies only to an HTTP server");
             }
@@ -401,6 +481,16 @@ UpstreamConfig parse_upstream(const std::string& source, const std::string& id,
                                   "needs an https:// URL, or an http:// URL of a loopback host");
             }
             secrets.push_back(upstream.bearer_token);
+        }
+        if (const auto* oauth = section.find("oauth")) {
+            if (section.find("bearer_token") != nullptr) {
+                throw ConfigError(source, section.key("oauth"), "cannot be set with \"bearer_token\"");
+            }
+            if (!https && !is_loopback_host(url_host(upstream.url))) {
+                throw ConfigError(source, section.key("oauth"),
+                                  "needs an https:// URL, or an http:// URL of a loopback host");
+            }
+            upstream.oauth = parse_oauth(source, section.key("oauth"), *oauth, env, secrets);
         }
     }
     if (const auto* env_object = section.find("env")) {

@@ -36,6 +36,9 @@ struct FixtureOptions {
     std::string tls_client_ca;
     /// Refuse requests that do not carry this bearer token; empty accepts every request.
     std::string bearer_token;
+    /// Serve protected resource metadata that names this authorization server; needs `port` and
+    /// `bearer_token`.
+    std::string authorization_server;
 };
 
 /// What an in-process fixture saw.
