@@ -16,7 +16,8 @@ on one Streamable HTTP endpoint. It is built on the
   Streamable HTTP, plain or with TLS, sending a bearer token when configured. For each server it
   uses revision 2026-07-28, the earlier revisions or whichever the server offers.
 - Serves clients over plain HTTP or HTTPS, with optional client certificates, and can require a
-  bearer token from a list of configured tokens.
+  bearer token from a list of configured tokens. With `--stdio` it serves one client over
+  standard input and output instead, for clients that launch their servers.
 - Prefixes every tool and prompt name with the server's id (`files__read_file`), and maps
   resource URIs to `mcpj://<server>/<encoded URI>`, so names from different servers never clash.
 - Refuses a call it cannot take at once instead of queueing it. It limits how many calls run at
@@ -36,10 +37,9 @@ willing to show to your clients' models.
 
 ## Not supported yet
 
-Progress notifications, configuration reload, a standard input and output endpoint for clients,
-OAuth for clients and servers, and live catalogs. A server's own requests to the client
-(elicitation, sampling, roots) get an error and are never passed on. Resource templates,
-subscriptions and the servers' log notifications are not passed on either.
+Progress notifications, configuration reload, OAuth for clients and servers, and live catalogs. A
+server's own requests to the client (elicitation, sampling, roots) get an error and are never passed
+on. Resource templates, subscriptions and the servers' log notifications are not passed on either.
 
 The gateway listens on a loopback address unless the configuration sets another one with both
 TLS and client tokens, or with `insecure_bind`.
@@ -77,7 +77,12 @@ mcp-junction --config junction.json
 ```
 
 `--check` reads and checks the file, then exits. Clients connect to `http://127.0.0.1:8080/mcp`
-with the example file. [docs/operations.md](docs/operations.md) describes errors, metrics, logs,
+with the example file.
+
+A client that launches its MCP servers can launch the gateway as one of them with
+`mcp-junction --config junction.json --stdio`. It then serves that client over standard input and
+output, and `listen` does not apply. Its admin endpoint still starts: set `admin.enabled` to
+`false`, or `admin.port` to `0`, when several gateways run at once. [docs/operations.md](docs/operations.md) describes errors, metrics, logs,
 readiness and shutdown.
 
 ## Contributing

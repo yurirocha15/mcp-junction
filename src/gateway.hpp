@@ -11,13 +11,16 @@
 #include <mcp/protocol/completion.hpp>
 #include <mcp/server/server.hpp>
 #include <mcp/transport/tls.hpp>
+#include <mcp/transport/transport.hpp>
 
 #include <boost/asio/steady_timer.hpp>
 
 #include <nlohmann/json.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -57,7 +60,12 @@ class Gateway {
     /// children have exited or been ended. Throws when the gateway cannot start.
     void run();
 
-    /// Ends run() as SIGTERM does; callable from any thread.
+    /// Serves one client over standard input and output instead, until its input ends, SIGINT,
+    /// SIGTERM or stop(), then shuts down as run() does. Nothing else may write to standard
+    /// output meanwhile: it is pointed at standard error while the client is served.
+    void run_stdio();
+
+    /// Ends run() or run_stdio() as SIGTERM does; callable from any thread.
     void stop();
 
     /// The port of the MCP endpoint while run() serves, else 0.
@@ -84,6 +92,16 @@ class Gateway {
     };
 
     mcp::Task<void> start(mcp::Executor executor);
+    /// run_stdio()'s work on its event loop: start, serve the client, drain, shut down.
+    mcp::Task<void> serve_stdio(std::shared_ptr<mcp::ITransport> transport, mcp::Executor executor);
+    /// Begins the drain of run_stdio(): new calls are refused, and once the calls in flight have
+    /// finished or `drain_timeout` passed, @p transport closes, which ends the client's session.
+    void stop_stdio(std::shared_ptr<mcp::ITransport> transport, const mcp::Executor& executor);
+    /// Waits until no call is in flight, for @p timeout at most.
+    mcp::Task<void> wait_for_calls(std::chrono::milliseconds timeout);
+    /// Closes the admin listener and the upstreams at once, for a loop that a deadline ended
+    /// before shutdown() finished.
+    void close_now();
     void begin_drain();
     mcp::Task<void> shutdown();
     void register_catalog(const std::shared_ptr<Upstream>& upstream, Catalog& catalog);
@@ -123,6 +141,11 @@ class Gateway {
     std::atomic<std::uint16_t> admin_port_{0};
     std::atomic<bool> started_{false};
     std::atomic<bool> draining_{false};
+    /// Set while run_stdio() serves: what stop() does then.
+    std::function<void()> stdio_stop_;
+    std::mutex stdio_mutex_;
+    /// shutdown() has released the upstreams.
+    std::atomic<bool> stopped_{false};
     std::atomic<std::uint64_t> next_call_id_{1};
     /// The pause between attempts to start the required upstreams. start() owns the timer, so it
     /// ends with the event loop; shutdown() only cancels it.

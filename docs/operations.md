@@ -104,3 +104,8 @@ with HTTP status 503 and `Connection: close`. Calls in progress may finish for
 `drain_timeout_ms`. Then the gateway closes its admin endpoint and the servers, and waits up to
 `upstream_close_timeout_ms` for launched servers to end. The process exits at most
 `shutdown_timeout_ms` after the signal.
+
+With `--stdio`, the end of standard input stops the gateway as a signal does. A call that arrives
+during the drain fails as `shutting down`. Standard output carries only protocol messages: the
+gateway points the process's standard output at standard error while it serves, so a stray write
+cannot reach the client.

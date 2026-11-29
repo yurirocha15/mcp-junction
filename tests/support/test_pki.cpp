@@ -60,8 +60,7 @@ Cert make_certificate(EVP_PKEY* key, const char* common_name, X509* issuer, EVP_
     X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
                                reinterpret_cast<const unsigned char*>(common_name), -1, -1, 0);
     X509* signer = issuer == nullptr ? cert.get() : issuer;
-    check(X509_set_issuer_name(cert.get(), X509_get_subject_name(signer)) == 1,
-          "X509_set_issuer_name");
+    check(X509_set_issuer_name(cert.get(), X509_get_subject_name(signer)) == 1, "X509_set_issuer_name");
     if (authority) {
         add_extension(cert.get(), signer, NID_basic_constraints, "critical,CA:TRUE");
         add_extension(cert.get(), signer, NID_key_usage, "critical,keyCertSign,cRLSign");
@@ -93,8 +92,8 @@ void write_key(const std::string& path, EVP_PKEY* key) {
     const int written = PEM_write_PrivateKey(file, key, nullptr, nullptr, 0, nullptr, nullptr);
     std::fclose(file);
     check(written == 1, "PEM_write_PrivateKey");
-    std::filesystem::permissions(path, std::filesystem::perms::owner_read |
-                                           std::filesystem::perms::owner_write);
+    std::filesystem::permissions(
+        path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
 }
 
 }  // namespace
@@ -104,12 +103,12 @@ TestPki make_test_pki(const std::string& directory) {
     const auto path = [&directory](const char* name) {
         return (std::filesystem::path(directory) / name).string();
     };
-    TestPki pki{path("ca.pem"),         path("server.pem"), path("server-key.pem"),
-                path("client.pem"),     path("client-key.pem"), path("other-ca.pem")};
+    TestPki pki{path("ca.pem"),     path("server.pem"),     path("server-key.pem"),
+                path("client.pem"), path("client-key.pem"), path("other-ca.pem")};
 
     const Key ca_key = make_key();
-    const Cert ca = make_certificate(ca_key.get(), "junction test CA", nullptr, nullptr, 1, true,
-                                     nullptr, nullptr);
+    const Cert ca =
+        make_certificate(ca_key.get(), "junction test CA", nullptr, nullptr, 1, true, nullptr, nullptr);
     const Key server_key = make_key();
     const Cert server = make_certificate(server_key.get(), "localhost", ca.get(), ca_key.get(), 2,
                                          false, "serverAuth", "DNS:localhost,IP:127.0.0.1");
@@ -117,8 +116,8 @@ TestPki make_test_pki(const std::string& directory) {
     const Cert client = make_certificate(client_key.get(), "junction test client", ca.get(),
                                          ca_key.get(), 3, false, "clientAuth", nullptr);
     const Key other_key = make_key();
-    const Cert other = make_certificate(other_key.get(), "junction other CA", nullptr, nullptr, 4,
-                                        true, nullptr, nullptr);
+    const Cert other = make_certificate(other_key.get(), "junction other CA", nullptr, nullptr, 4, true,
+                                        nullptr, nullptr);
 
     write_certificate(pki.ca_file, ca.get());
     write_certificate(pki.server_certificate, server.get());

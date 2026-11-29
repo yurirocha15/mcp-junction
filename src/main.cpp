@@ -14,14 +14,15 @@
 namespace {
 
 constexpr std::string_view g_USAGE =
-    "Usage: mcp-junction --config FILE [--check]\n"
+    "Usage: mcp-junction --config FILE [--check | --stdio]\n"
     "       mcp-junction --version | --help\n"
     "\n"
     "Serves the tools, prompts and resources of the MCP servers FILE names on one\n"
-    "Streamable HTTP endpoint.\n"
+    "Streamable HTTP endpoint, or to one client over standard input and output.\n"
     "\n"
     "  --config FILE  the JSON configuration\n"
     "  --check        read and check FILE, then exit: 0 when it is valid\n"
+    "  --stdio        serve one client over standard input and output instead of HTTP\n"
     "  --version      print the version\n"
     "  --help         print this text\n";
 
@@ -30,6 +31,7 @@ constexpr std::string_view g_USAGE =
 int main(int argc, char** argv) {
     std::string config_path;
     bool check_only = false;
+    bool stdio = false;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
         if (arg == "--help" || arg == "-h") {
@@ -42,6 +44,8 @@ int main(int argc, char** argv) {
         }
         if (arg == "--check") {
             check_only = true;
+        } else if (arg == "--stdio") {
+            stdio = true;
         } else if (arg == "--config" && i + 1 < argc) {
             config_path = argv[++i];
         } else {
@@ -75,7 +79,11 @@ int main(int argc, char** argv) {
     auto logger = junction::Logger::to_stderr(junction::parse_log_level(config.log_level), redactor);
     try {
         junction::Gateway gateway(std::move(config), logger);
-        gateway.run();
+        if (stdio) {
+            gateway.run_stdio();
+        } else {
+            gateway.run();
+        }
     } catch (const std::exception& error) {
         logger->error("gateway_failed", {{"error", error.what()}});
         return 1;

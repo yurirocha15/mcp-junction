@@ -2,6 +2,7 @@
 
 #include <mcp/client/endpoint.hpp>
 #include <mcp/client/error.hpp>
+#include <mcp/transport/stdio_client.hpp>
 
 #include <gtest/gtest.h>
 
@@ -15,6 +16,7 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <thread>
@@ -389,6 +391,116 @@ TEST(MalformedResults, NeverCrashAndNeverSucceed) {
     EXPECT_EQ(gateway.terminate(std::chrono::seconds(25)), 0);
 }
 #endif
+
+TEST(StdioClients, ServedOverStandardInputAndOutput) {
+    HttpFixture upstream;
+    const std::string dir = test_dir() + "/stdio-gateway";
+    std::filesystem::create_directories(dir);
+    nlohmann::json config = test_config(
+        {{"web", http_upstream(upstream.url(), "modern")}, {"local", stdio_upstream({}, "legacy")}});
+    config["admin"] = {{"enabled", false}};
+    const std::string config_path = dir + "/gateway.json";
+    std::ofstream(config_path) << config.dump(2);
+    ::chmod(config_path.c_str(), 0600);
+
+    std::promise<mcp::ProcessExit> exited;
+    auto exit_status = exited.get_future();
+    mcp::StdioProcessOptions process;
+    process.command = JUNCTION_BINARY;
+    process.arguments = {"--config", config_path, "--stdio"};
+    process.stderr_mode = mcp::StderrMode::eCapture;
+    std::mutex log_mutex;
+    std::string log;
+    process.on_stderr_line = [&](std::string_view line) {
+        std::scoped_lock lock(log_mutex);
+        log.append(line).append("\n");
+    };
+    process.on_exit = [&exited](const mcp::ProcessExit& exit) { exited.set_value(exit); };
+    mcp::StdioRestartPolicy no_restart;
+    no_restart.max_restarts = 0;
+    {
+        mcp::Client client(mcp::Endpoint::stdio(process, no_restart), client_options(false));
+        client.sync().connect("junction-test", "1.0");
+        const auto names = all_tool_names(client);
+        const std::set<std::string> listed(names.begin(), names.end());
+        EXPECT_TRUE(listed.contains("web__echo"));
+        EXPECT_TRUE(listed.contains("local__echo"));
+        EXPECT_EQ(call_tool(client, "web__echo", {{"text", "over stdio"}}).text, "over stdio");
+        EXPECT_EQ(call_tool(client, "local__echo", {{"text", "both ways"}}).text, "both ways");
+        // Closing the client ends the gateway's input, which ends the gateway.
+        client.close();
+    }
+    ASSERT_EQ(exit_status.wait_for(std::chrono::seconds(30)), std::future_status::ready);
+    const auto status = exit_status.get();
+    std::scoped_lock lock(log_mutex);
+    EXPECT_FALSE(status.signaled) << log;
+    EXPECT_EQ(status.code, 0) << log;
+    EXPECT_NE(log.find("\"gateway_stopped\""), std::string::npos) << log;
+    EXPECT_EQ(log.find("\"error\""), std::string::npos) << log;
+}
+
+TEST(StdioClients, StopsOnSigtermWithoutAnInputEnd) {
+    HttpFixture upstream;
+    const std::string dir = test_dir() + "/stdio-sigterm";
+    std::filesystem::create_directories(dir);
+    nlohmann::json config = test_config({{"web", http_upstream(upstream.url(), "modern")}});
+    config["admin"] = {{"enabled", false}};
+    const std::string config_path = dir + "/gateway.json";
+    std::ofstream(config_path) << config.dump(2);
+    ::chmod(config_path.c_str(), 0600);
+    // Standard input stays open: a pipe nobody writes to.
+    int input[2];
+    ASSERT_EQ(::pipe(input), 0);
+    const std::string log_path = dir + "/gateway.log";
+    // Emptied before the child starts, so the wait below reads this run's lines only.
+    const int log = ::open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    ASSERT_GE(log, 0);
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        ::dup2(input[0], STDIN_FILENO);
+        ::dup2(log, STDERR_FILENO);
+        const int null = ::open("/dev/null", O_WRONLY);
+        ::dup2(null, STDOUT_FILENO);
+        ::close(input[1]);
+        ::execl(JUNCTION_BINARY, JUNCTION_BINARY, "--config", config_path.c_str(), "--stdio",
+                static_cast<char*>(nullptr));
+        ::_exit(127);
+    }
+    ::close(input[0]);
+    ::close(log);
+    // A failed assertion returns early: the child still ends with the test.
+    struct Reap {
+        pid_t pid;
+        bool done = false;
+        ~Reap() {
+            if (!done) {
+                ::kill(pid, SIGKILL);
+                int ignored = 0;
+                ::waitpid(pid, &ignored, 0);
+            }
+        }
+    } reap{pid};
+    const auto read_log = [&log_path] {
+        std::ifstream in(log_path);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    ASSERT_TRUE(GatewayRunner::wait_for(
+        [&] { return read_log().find("\"gateway_ready\"") != std::string::npos; },
+        std::chrono::seconds(30)))
+        << read_log();
+    const auto signalled = std::chrono::steady_clock::now();
+    ::kill(pid, SIGTERM);
+    int status = 0;
+    ASSERT_TRUE(GatewayRunner::wait_for([&] { return ::waitpid(pid, &status, WNOHANG) == pid; },
+                                        std::chrono::seconds(30)))
+        << read_log();
+    reap.done = true;
+    ::close(input[1]);
+    EXPECT_TRUE(WIFEXITED(status)) << read_log();
+    EXPECT_EQ(WEXITSTATUS(status), 0) << read_log();
+    EXPECT_LT(std::chrono::steady_clock::now() - signalled, std::chrono::seconds(10)) << read_log();
+    EXPECT_NE(read_log().find("\"gateway_stopped\""), std::string::npos) << read_log();
+}
 
 }  // namespace
 }  // namespace junction::test

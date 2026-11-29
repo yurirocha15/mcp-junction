@@ -14,3 +14,4 @@ All notable changes to this project are documented in this file. The format foll
 - Prometheus metrics, liveness and readiness on an admin endpoint, and JSON log lines.
 - Completion of prompt arguments, and cancellation of a call passed on to the server answering it.
 - HTTPS on both sides, client certificates, bearer tokens for clients and for HTTP servers.
+- `--stdio` serves one client over standard input and output instead of HTTP.

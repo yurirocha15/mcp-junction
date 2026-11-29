@@ -14,15 +14,21 @@
 #include <mcp/core/constants.hpp>
 #include <mcp/server/http_run_options.hpp>
 #include <mcp/transport/http_session_manager.hpp>
+#include <mcp/transport/stdio.hpp>
 #include <mcp/transport/transport.hpp>
 
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/post.hpp>
 #include <boost/asio/redirect_error.hpp>
+#include <boost/asio/signal_set.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
 
+#include <csignal>
 #include <exception>
+#include <thread>
 
 namespace junction {
 
@@ -199,7 +205,128 @@ void Gateway::run() {
     server_.run_http(host, config_.listen_port, options);
 }
 
-void Gateway::stop() { server_.stop(); }
+void Gateway::stop() {
+    {
+        std::scoped_lock lock(stdio_mutex_);
+        if (stdio_stop_) {
+            stdio_stop_();
+            return;
+        }
+    }
+    server_.stop();
+}
+
+void Gateway::run_stdio() {
+    boost::asio::io_context io;
+    const mcp::Executor executor(io.get_executor());
+    std::shared_ptr<mcp::ITransport> transport = mcp::StdioTransport::create_owning_stdout(executor);
+    boost::asio::steady_timer deadline(io);
+    bool deadline_set = false;
+    const auto request_stop = [this, &io, &deadline, &deadline_set, transport, executor] {
+        boost::asio::post(io, [this, &io, &deadline, &deadline_set, transport, executor] {
+            if (!deadline_set) {
+                deadline_set = true;
+                // As run_http() does, the process ends at shutdown_timeout at the latest.
+                deadline.expires_after(config_.shutdown_timeout);
+                deadline.async_wait([&io](const boost::system::error_code& error) {
+                    if (!error) {
+                        io.stop();
+                    }
+                });
+            }
+            stop_stdio(transport, executor);
+        });
+    };
+    {
+        std::scoped_lock lock(stdio_mutex_);
+        stdio_stop_ = request_stop;
+    }
+    boost::asio::signal_set signals(io, SIGINT, SIGTERM);
+    signals.async_wait([&request_stop](const boost::system::error_code& error, int) {
+        if (!error) {
+            request_stop();
+        }
+    });
+    std::exception_ptr failure;
+    boost::asio::co_spawn(io, serve_stdio(transport, executor), [&](const std::exception_ptr& error) {
+        failure = error;
+        signals.cancel();
+        deadline.cancel();
+        // Work the SDK keeps queued after the session ended ends with the
+        // loop.
+        io.stop();
+    });
+    std::vector<std::thread> threads;
+    for (std::size_t i = 1; i < config_.io_threads; ++i) {
+        threads.emplace_back([&io] { io.run(); });
+    }
+    io.run();
+    io.stop();
+    for (auto& thread : threads) {
+        thread.join();
+    }
+    {
+        std::scoped_lock lock(stdio_mutex_);
+        stdio_stop_ = nullptr;
+    }
+    // What uses the loop ends while its services exist: after a deadline the upstreams and the
+    // transport are closed here, and the transport's read of standard input ends with it.
+    io.restart();
+    if (!stopped_) {
+        close_now();
+    }
+    transport->close();
+    io.poll();
+    transport.reset();
+    io.poll();
+    if (failure) {
+        std::rethrow_exception(failure);
+    }
+}
+
+mcp::Task<void> Gateway::serve_stdio(std::shared_ptr<mcp::ITransport> transport,
+                                     mcp::Executor executor) {
+    std::exception_ptr failure;
+    try {
+        co_await start(executor);
+        if (!draining_) {
+            auto serving = server_.run(transport, executor);
+            co_await std::move(serving);
+        }
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    // The client's input ended, or a stop closed it: the calls still running may finish.
+    begin_drain();
+    co_await wait_for_calls(config_.drain_timeout);
+    co_await shutdown();
+    transport->close();
+    if (failure) {
+        std::rethrow_exception(failure);
+    }
+}
+
+void Gateway::stop_stdio(std::shared_ptr<mcp::ITransport> transport, const mcp::Executor& executor) {
+    begin_drain();
+    boost::asio::co_spawn(
+        executor.get(),
+        [this, transport]() -> mcp::Task<void> {
+            co_await wait_for_calls(config_.drain_timeout);
+            transport->close();
+        },
+        boost::asio::detached);
+}
+
+mcp::Task<void> Gateway::wait_for_calls(std::chrono::milliseconds timeout) {
+    auto executor = co_await boost::asio::this_coro::executor;
+    boost::asio::steady_timer timer(executor);
+    const auto until = std::chrono::steady_clock::now() + timeout;
+    while (global_limit_.in_flight() > 0 && std::chrono::steady_clock::now() < until) {
+        timer.expires_after(g_CHILD_POLL);
+        boost::system::error_code ignored;
+        co_await timer.async_wait(boost::asio::redirect_error(boost::asio::use_awaitable, ignored));
+    }
+}
 
 std::uint16_t Gateway::port() const { return server_.bound_port(); }
 
@@ -265,9 +392,12 @@ mcp::Task<void> Gateway::start(mcp::Executor executor) {
                 register_catalog(upstream, catalog);
                 started = true;
             } catch (const std::exception& error) {
-                logger_->warn("upstream_start_failed", {{"upstream", upstream->id()},
-                                                        {"required", upstream->config().required},
-                                                        {"error", error.what()}});
+                // A start that a stop ended is not a failure of the upstream.
+                if (!draining_) {
+                    logger_->warn("upstream_start_failed", {{"upstream", upstream->id()},
+                                                            {"required", upstream->config().required},
+                                                            {"error", error.what()}});
+                }
             }
             if (started) {
                 std::scoped_lock lock(state_mutex_);
@@ -630,12 +760,24 @@ mcp::Task<void> Gateway::sweep_cancelled() {
 }
 
 void Gateway::begin_drain() {
-    draining_ = true;
+    {
+        // A start waiting to try a required upstream again ends now.
+        std::scoped_lock lock(state_mutex_);
+        if (auto timer = start_timer_.lock()) {
+            timer->cancel();
+        }
+    }
+    if (draining_.exchange(true)) {
+        return;
+    }
     logger_->info("gateway_draining", {{"drain_timeout_ms", config_.drain_timeout.count()}});
 }
 
 mcp::Task<void> Gateway::shutdown() {
     draining_ = true;
+    if (stopped_) {
+        co_return;
+    }
     std::vector<std::shared_ptr<Upstream>> upstreams;
     {
         std::scoped_lock lock(state_mutex_);
@@ -673,7 +815,31 @@ mcp::Task<void> Gateway::shutdown() {
     for (const auto& upstream : upstreams) {
         upstream->release();
     }
+    stopped_ = true;
     logger_->info("gateway_stopped", {{"children_running", children()}});
+}
+
+void Gateway::close_now() {
+    draining_ = true;
+    std::vector<std::shared_ptr<Upstream>> upstreams;
+    {
+        std::scoped_lock lock(state_mutex_);
+        upstreams = upstreams_;
+    }
+    if (admin_) {
+        admin_->close();
+        admin_.reset();
+    }
+    std::int64_t children = 0;
+    for (const auto& upstream : upstreams) {
+        upstream->close();
+        upstream->release();
+        children += upstream->running_children();
+    }
+    stopped_ = true;
+    logger_->warn("shutdown_timeout_reached",
+                  {{"shutdown_timeout_ms", config_.shutdown_timeout.count()}});
+    logger_->info("gateway_stopped", {{"children_running", children}});
 }
 
 bool Gateway::ready() const {
