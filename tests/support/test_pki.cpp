@@ -20,8 +20,12 @@ struct KeyDelete {
 struct CertDelete {
     void operator()(X509* cert) const { X509_free(cert); }
 };
+struct NameDelete {
+    void operator()(X509_NAME* name) const { X509_NAME_free(name); }
+};
 using Key = std::unique_ptr<EVP_PKEY, KeyDelete>;
 using Cert = std::unique_ptr<X509, CertDelete>;
+using Name = std::unique_ptr<X509_NAME, NameDelete>;
 
 void check(bool ok, const char* what) {
     if (!ok) {
@@ -56,9 +60,14 @@ Cert make_certificate(EVP_PKEY* key, const char* common_name, X509* issuer, EVP_
     X509_gmtime_adj(X509_getm_notBefore(cert.get()), -3600);
     X509_gmtime_adj(X509_getm_notAfter(cert.get()), 7L * 24 * 3600);
     check(X509_set_pubkey(cert.get(), key) == 1, "X509_set_pubkey");
-    X509_NAME* name = X509_get_subject_name(cert.get());
-    X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
-                               reinterpret_cast<const unsigned char*>(common_name), -1, -1, 0);
+    // OpenSSL 4 hands out a certificate's subject read-only, so the name is built apart and copied.
+    Name name(X509_NAME_new());
+    check(name != nullptr, "X509_NAME_new");
+    check(
+        X509_NAME_add_entry_by_txt(name.get(), "CN", MBSTRING_ASC,
+                                   reinterpret_cast<const unsigned char*>(common_name), -1, -1, 0) == 1,
+        "X509_NAME_add_entry_by_txt");
+    check(X509_set_subject_name(cert.get(), name.get()) == 1, "X509_set_subject_name");
     X509* signer = issuer == nullptr ? cert.get() : issuer;
     check(X509_set_issuer_name(cert.get(), X509_get_subject_name(signer)) == 1, "X509_set_issuer_name");
     if (authority) {
