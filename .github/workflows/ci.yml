@@ -148,7 +148,8 @@ jobs:
         run: cmake --build build --parallel 4
       - name: Test
         env:
-          TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+          TSAN_OPTIONS: >-
+            halt_on_error=1:second_deadlock_stack=1:suppressions=${{ github.workspace }}/tests/tsan.supp
         run: ctest --test-dir build -L concurrency $CTEST_ARGS
 
   jammy-floor:

@@ -14,7 +14,9 @@ The tests carry labels, so `ctest -L <label>` runs one group: `unit`, `integrati
 
 `-DMCP_JUNCTION_SANITIZE=ON` builds with AddressSanitizer and UndefinedBehaviorSanitizer, and
 `-DMCP_JUNCTION_TSAN=ON` with ThreadSanitizer. Sanitizer builds skip the memory bounds, since the
-sanitizers keep freed memory aside, and use the sanitizers' allocator in place of mimalloc.
+sanitizers keep freed memory aside, and use the sanitizers' allocator in place of mimalloc. Run
+ThreadSanitizer builds with `TSAN_OPTIONS=suppressions=$PWD/tests/tsan.supp`; the file lists the
+reports that are not defects of the gateway, each with its reason.
 
 The benchmark and its scripts are described in [`bench/README.md`](../bench/README.md);
 `python3 -m pytest bench/tests -q` tests the scripts without starting a container.

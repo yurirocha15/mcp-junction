@@ -1,0 +1,8 @@
+# ThreadSanitizer suppressions for the tests. Each entry names a report that is not a defect in the
+# gateway; keep the list short and add nothing without the reasoning beside it.
+
+# Asio frees a shared executor after a release decrement of its reference count followed by
+# atomic_thread_fence(acquire), the standard pattern. ThreadSanitizer does not credit the standalone
+# fence and reports the delete as racing with the decrement. Seen where co_spawn() runs on a strand,
+# such as the SDK's serialized transport writer; the SDK's own suppressions list it too.
+race:boost::asio::execution::detail::shared_target_executor
