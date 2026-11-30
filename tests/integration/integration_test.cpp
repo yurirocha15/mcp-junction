@@ -506,7 +506,7 @@ TEST(Cancellation, ClientCancelReachesTheUpstreamInEveryEraPair) {
             options.cancellation = token;
             auto call = std::async(std::launch::async, [&client, &id, &options] {
                 try {
-                    client->sync().call_tool(id + "__slow", {{"ms", 10000}}, options);
+                    client->sync().call_tool(id + "__slow", {{"ms", 30000}}, options);
                     return 0;
                 } catch (const mcp::McpError& error) {
                     return error.code();
@@ -518,11 +518,13 @@ TEST(Cancellation, ClientCancelReachesTheUpstreamInEveryEraPair) {
             token.cancel();
             EXPECT_EQ(call.get(), mcp::constants::jsonrpc::g_REQUEST_CANCELLED);
             ++cancelled;
-            // The upstream sees the cancellation within the sweep, not when the call would end.
+            // The upstream sees the cancellation long before the call would end. A server notices a
+            // 2026-07-28 client that closed its connection at a disconnect probe, once a second, so
+            // each 2026-07-28 hop adds about a second.
             EXPECT_TRUE(GatewayRunner::wait_for(
                 [&] { return upstream.state().slow_cancelled.load() == cancelled; },
-                std::chrono::seconds(3)));
-            EXPECT_LT(std::chrono::steady_clock::now() - cancelled_at, std::chrono::seconds(3));
+                std::chrono::seconds(8)));
+            EXPECT_LT(std::chrono::steady_clock::now() - cancelled_at, std::chrono::seconds(8));
         }
     }
     EXPECT_TRUE(GatewayRunner::wait_for([&] {
