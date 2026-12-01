@@ -52,6 +52,10 @@ describe the server itself (`serverInfo` in `_meta`, `resultType`, `cacheScope`,
 `mcpj:<id>:` before resource URIs and replaces configured secrets with `[redacted]`. Lists and
 `resources/read` results tell clients not to cache them.
 
+A client of revision 2025-11-25 or earlier whose stream breaks can resume it from the last 16
+events of its session, as long as they hold 1 MiB or less (the newest event is kept whatever its
+size). Resuming from an older event gets HTTP status 410.
+
 ## Cancellation and completion
 
 A client cancels a call with `notifications/cancelled`, or, in revision 2026-07-28, by closing

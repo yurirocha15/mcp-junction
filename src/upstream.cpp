@@ -247,10 +247,14 @@ std::shared_ptr<mcp::Client> Upstream::make_client(const std::shared_ptr<Session
         mcp::HttpEndpointOptions http;
         const std::size_t cap = global_.response_cap_bytes();
         const bool counts_exclusions = session->index == 0;
-        http.configure = [weak, cap, counts_exclusions, tls = tls_, token = config_.bearer_token,
+        // Calls take the sessions in turn, so each session keeps open as many connections as its
+        // share of the calls in flight to this upstream may use at once.
+        const std::size_t idle = (limit_.limit() + sessions_.size() - 1) / sessions_.size();
+        http.configure = [weak, cap, idle, counts_exclusions, tls = tls_, token = config_.bearer_token,
                           server_name = config_.tls ? config_.tls->server_name : std::string()](
                              mcp::HttpClientTransport& client_transport) {
             client_transport.set_max_message_bytes(cap);
+            client_transport.set_max_idle_connections(idle);
             if (tls) {
                 client_transport.set_tls(tls);
             }

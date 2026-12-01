@@ -41,6 +41,10 @@ constexpr std::size_t g_MAX_DETAIL_CHARS = 1000;
 constexpr std::chrono::milliseconds g_CHILD_POLL{10};
 /// How often the calls in flight are checked for a client's cancellation.
 constexpr std::chrono::milliseconds g_CANCEL_SWEEP{25};
+/// The events a client session of revision 2025-11-25 or earlier keeps for resuming its streams.
+constexpr std::size_t g_RESUMABLE_EVENTS = 16;
+/// The bytes those events may hold; the newest event is kept whatever its size.
+constexpr std::size_t g_RESUMABLE_BYTES = std::size_t{1} << 20;
 
 std::vector<std::string> upstream_ids(const Config& config) {
     std::vector<std::string> ids;
@@ -195,6 +199,8 @@ Gateway::~Gateway() = default;
 void Gateway::run() {
     mcp::HttpRunOptions options;
     options.io_threads = config_.io_threads;
+    options.event_store_capacity = g_RESUMABLE_EVENTS;
+    options.event_store_max_bytes = g_RESUMABLE_BYTES;
     options.configure = [this](mcp::StreamableHttpSessionManager& manager) {
         if (!config_.allowed_origins.empty()) {
             manager.set_allowed_origins(config_.allowed_origins);
