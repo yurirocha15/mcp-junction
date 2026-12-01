@@ -34,6 +34,7 @@
 namespace junction {
 
 class AdminServer;
+class ClientTokenChecker;
 class Logger;
 class TokenTable;
 class Upstream;
@@ -164,6 +165,8 @@ class Gateway {
     /// The client tokens; null when clients are not authenticated. Guarded by tokens_mutex_.
     std::shared_ptr<const TokenTable> tokens_;
     mutable std::mutex tokens_mutex_;
+    /// Checks OAuth access tokens; set when the listener starts with auth.oauth.
+    std::shared_ptr<ClientTokenChecker> oauth_;
     InFlightLimit global_limit_;
     std::atomic<std::chrono::milliseconds::rep> call_timeout_ms_;
     std::optional<std::filesystem::path> config_file_;

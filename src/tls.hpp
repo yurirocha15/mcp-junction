@@ -17,6 +17,10 @@ std::shared_ptr<const mcp::TlsServerContext> make_listen_tls(const Config& confi
 std::shared_ptr<const mcp::TlsClientContext> make_upstream_tls(const Config& config,
                                                                const UpstreamConfig& upstream);
 
+/// The TLS context the gateway fetches the OAuth issuer's metadata and keys with, or null for the
+/// system's defaults. Throws ConfigError naming `auth.oauth.tls` when a file cannot be used.
+std::shared_ptr<const mcp::TlsClientContext> make_client_oauth_tls(const Config& config);
+
 /// Builds every TLS context of @p config once, so a file that cannot be used fails the check.
 void check_tls(const Config& config);
 

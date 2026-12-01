@@ -2,6 +2,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -11,6 +12,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace junction {
@@ -126,6 +128,43 @@ struct ClientToken {
     bool operator==(const ClientToken&) const = default;
 };
 
+/// The JOSE signature algorithms the gateway verifies OAuth access tokens with.
+inline constexpr std::array<std::string_view, 10> g_OAUTH_ALGORITHMS = {
+    "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA"};
+
+/// The principals of OAuth access tokens start with this, so none matches a configured token's.
+inline constexpr std::string_view g_OAUTH_PRINCIPAL_PREFIX = "oauth:";
+
+/// How the gateway accepts OAuth access tokens from clients: JWTs (RFC 9068) that a key of the
+/// issuer's JWKS signs, issued for one of the gateway's audiences.
+struct ClientOAuth {
+    /// The gateway's canonical URL, published in its protected resource metadata.
+    std::string resource;
+    std::string issuer;
+    /// The `aud` values a token may carry; one of them must be there.
+    std::vector<std::string> audiences;
+    /// Where the issuer's keys are; empty finds them in the issuer's metadata.
+    std::string jwks_uri;
+    /// The signature algorithms accepted, by their JOSE names.
+    std::vector<std::string> algorithms;
+    /// The `typ` header values accepted, compared without case and an `application/` prefix.
+    std::vector<std::string> token_types;
+    std::vector<std::string> scopes_supported;
+    /// Scopes every request needs; a token without one is answered 403.
+    std::vector<std::string> required_scopes;
+    /// The claim that names the principal.
+    std::string principal_claim = "sub";
+    std::chrono::seconds leeway{60};
+    /// How the issuer's metadata and keys are fetched over HTTPS.
+    std::optional<UpstreamTls> tls;
+
+    bool operator==(const ClientOAuth&) const = default;
+};
+
+/// A JWT `typ` value without case and without the `application/` prefix RFC 7515 lets it drop,
+/// so `application/at+JWT` reads as `at+jwt`.
+std::string oauth_token_type(std::string type);
+
 /// The whole gateway configuration, after defaults and checks.
 struct Config {
     std::string source;  ///< The file it was read from, for messages.
@@ -136,8 +175,10 @@ struct Config {
     std::vector<std::string> allowed_origins;
     std::vector<std::string> allowed_hosts;
     std::optional<ListenTls> listen_tls;
-    /// The tokens clients authenticate with; empty serves clients without authentication.
+    /// The tokens clients authenticate with.
     std::vector<ClientToken> client_tokens;
+    /// OAuth access tokens clients may authenticate with as well.
+    std::optional<ClientOAuth> client_oauth;
 
     bool admin_enabled = true;
     std::string admin_host = "127.0.0.1";
@@ -174,8 +215,12 @@ struct Config {
     /// Every value resolved from `${NAME}` or `file:`, so output can be cleaned of them.
     std::vector<std::string> secrets;
 
-    /// Clients connect over TLS and authenticate with a token.
-    [[nodiscard]] bool secured() const { return listen_tls.has_value() && !client_tokens.empty(); }
+    /// Clients authenticate, with a configured token or an OAuth access token; without either the
+    /// gateway serves them without authentication.
+    [[nodiscard]] bool authenticates() const { return !client_tokens.empty() || client_oauth; }
+
+    /// Clients connect over TLS and authenticate.
+    [[nodiscard]] bool secured() const { return listen_tls.has_value() && authenticates(); }
 
     /// The most bytes one message from an upstream may hold.
     [[nodiscard]] std::size_t response_cap_bytes() const {

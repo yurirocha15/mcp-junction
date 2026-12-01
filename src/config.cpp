@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -297,18 +298,17 @@ ListenTls parse_listen_tls(const std::string& source, const nlohmann::json& valu
 
 constexpr std::size_t g_MIN_TOKEN_CHARS = 16;
 constexpr std::size_t g_MAX_PRINCIPAL_CHARS = 128;
+constexpr std::uint64_t g_MAX_LEEWAY_SECONDS = 300;
 
-std::vector<ClientToken> parse_auth(const std::string& source, const nlohmann::json& value,
-                                    const EnvLookup& env, std::vector<std::string>& secrets) {
-    const Section section(source, value, "auth", {"tokens"});
-    const auto* tokens = section.find("tokens");
-    if (tokens == nullptr || !tokens->is_array() || tokens->empty()) {
+std::vector<ClientToken> parse_client_tokens(const std::string& source, const nlohmann::json& tokens,
+                                             const EnvLookup& env, std::vector<std::string>& secrets) {
+    if (!tokens.is_array() || tokens.empty()) {
         throw ConfigError(source, "auth.tokens", "must be a list of at least one token");
     }
     std::vector<ClientToken> parsed;
     std::set<std::string> seen;
-    for (std::size_t i = 0; i < tokens->size(); ++i) {
-        const Section entry(source, (*tokens)[i], "auth.tokens[" + std::to_string(i) + "]",
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+        const Section entry(source, tokens[i], "auth.tokens[" + std::to_string(i) + "]",
                             {"principal", "token"});
         ClientToken token;
         entry.read("principal", token.principal);
@@ -317,6 +317,10 @@ std::vector<ClientToken> parse_auth(const std::string& source, const nlohmann::j
                         [](char c) { return c < 0x21 || c > 0x7e; })) {
             throw ConfigError(source, entry.key("principal"),
                               "must be 1 to 128 printable characters without spaces");
+        }
+        if (token.principal.rfind(g_OAUTH_PRINCIPAL_PREFIX, 0) == 0) {
+            throw ConfigError(source, entry.key("principal"),
+                              "must not start with \"oauth:\", which names OAuth principals");
         }
         std::string text;
         entry.read("token", text);
@@ -331,6 +335,118 @@ std::vector<ClientToken> parse_auth(const std::string& source, const nlohmann::j
         parsed.push_back(std::move(token));
     }
     return parsed;
+}
+
+/// Whether @p url is `https://`, or `http://` with a loopback host, and has no fragment.
+bool is_fetchable_url(const std::string& url) {
+    const bool https = url.rfind("https://", 0) == 0;
+    if (!https && url.rfind("http://", 0) != 0) {
+        return false;
+    }
+    const auto host = url_host(url);
+    return !host.empty() && url.find('#') == std::string::npos && (https || is_loopback_host(host));
+}
+
+/// Whether @p scope is one scope token of RFC 6749 section 3.3.
+bool is_scope_token(const std::string& scope) {
+    return !scope.empty() && std::all_of(scope.begin(), scope.end(), [](char c) {
+        return c >= 0x21 && c <= 0x7e && c != '"' && c != '\\';
+    });
+}
+
+ClientOAuth parse_client_oauth(const std::string& source, const Section& auth,
+                               const nlohmann::json& value) {
+    const Section section(
+        source, value, auth.key("oauth"),
+        {"resource", "issuer", "audiences", "jwks_uri", "algorithms", "token_types", "scopes_supported",
+         "required_scopes", "principal_claim", "leeway_seconds", "tls"});
+    const std::string url_rule = "must be an https:// URL, or an http:// URL of a loopback host";
+    ClientOAuth oauth;
+    section.read("resource", oauth.resource);
+    if (!is_fetchable_url(oauth.resource)) {
+        throw ConfigError(source, section.key("resource"), url_rule);
+    }
+    section.read("issuer", oauth.issuer);
+    if (!is_fetchable_url(oauth.issuer) || oauth.issuer.find('?') != std::string::npos) {
+        throw ConfigError(source, section.key("issuer"), url_rule + ", without a query");
+    }
+    if (section.find("audiences") != nullptr) {
+        section.read("audiences", oauth.audiences);
+        if (oauth.audiences.empty() ||
+            std::any_of(oauth.audiences.begin(), oauth.audiences.end(),
+                        [](const std::string& audience) { return audience.empty(); })) {
+            throw ConfigError(source, section.key("audiences"),
+                              "must list at least one audience, none of them empty");
+        }
+    } else {
+        oauth.audiences = {oauth.resource};
+    }
+    section.read("jwks_uri", oauth.jwks_uri);
+    if (!oauth.jwks_uri.empty() && !is_fetchable_url(oauth.jwks_uri)) {
+        throw ConfigError(source, section.key("jwks_uri"), url_rule);
+    }
+    oauth.algorithms.assign(g_OAUTH_ALGORITHMS.begin(), g_OAUTH_ALGORITHMS.end());
+    section.read("algorithms", oauth.algorithms);
+    if (oauth.algorithms.empty() ||
+        std::any_of(oauth.algorithms.begin(), oauth.algorithms.end(), [](const std::string& name) {
+            return std::find(g_OAUTH_ALGORITHMS.begin(), g_OAUTH_ALGORITHMS.end(), name) ==
+                   g_OAUTH_ALGORITHMS.end();
+        })) {
+        std::string names;
+        for (const auto name : g_OAUTH_ALGORITHMS) {
+            names += (names.empty() ? "" : ", ") + std::string(name);
+        }
+        throw ConfigError(source, section.key("algorithms"), "must list algorithms from " + names);
+    }
+    oauth.token_types = {"at+jwt"};
+    section.read("token_types", oauth.token_types);
+    for (auto& type : oauth.token_types) {
+        type = oauth_token_type(type);
+    }
+    if (oauth.token_types.empty() ||
+        std::any_of(oauth.token_types.begin(), oauth.token_types.end(),
+                    [](const std::string& type) { return type != "at+jwt" && type != "jwt"; })) {
+        throw ConfigError(source, section.key("token_types"), "must list \"at+jwt\", \"JWT\" or both");
+    }
+    for (const auto* name : {"scopes_supported", "required_scopes"}) {
+        auto& scopes = std::string_view(name) == "scopes_supported" ? oauth.scopes_supported
+                                                                    : oauth.required_scopes;
+        section.read(name, scopes);
+        if (!std::all_of(scopes.begin(), scopes.end(), is_scope_token)) {
+            throw ConfigError(source, section.key(name),
+                              "must list scopes of printable characters without spaces or quotes");
+        }
+    }
+    section.read("principal_claim", oauth.principal_claim);
+    if (oauth.principal_claim.empty()) {
+        throw ConfigError(source, section.key("principal_claim"), "must name a claim");
+    }
+    std::uint64_t leeway = static_cast<std::uint64_t>(oauth.leeway.count());
+    section.read("leeway_seconds", leeway, 0, g_MAX_LEEWAY_SECONDS);
+    oauth.leeway = std::chrono::seconds(static_cast<std::int64_t>(leeway));
+    if (const auto* tls = section.find("tls")) {
+        oauth.tls = parse_upstream_tls(source, section, *tls);
+        if (!oauth.tls->server_name.empty()) {
+            throw ConfigError(source, section.key("tls") + ".server_name", "applies only to upstreams");
+        }
+    }
+    return oauth;
+}
+
+void parse_auth(const std::string& source, const nlohmann::json& value, const EnvLookup& env,
+                Config& config) {
+    const Section section(source, value, "auth", {"tokens", "oauth"});
+    const auto* tokens = section.find("tokens");
+    const auto* oauth = section.find("oauth");
+    if (tokens == nullptr && oauth == nullptr) {
+        throw ConfigError(source, "auth", "must hold tokens, oauth or both");
+    }
+    if (tokens != nullptr) {
+        config.client_tokens = parse_client_tokens(source, *tokens, env, config.secrets);
+    }
+    if (oauth != nullptr) {
+        config.client_oauth = parse_client_oauth(source, section, *oauth);
+    }
 }
 
 UpstreamProtocol parse_protocol(const std::string& source, const std::string& key,
@@ -587,7 +703,7 @@ Config parse_config(const nlohmann::json& document, const std::string& source, c
         section.read("insecure_bind", config.admin_insecure_bind);
     }
     if (const auto* auth = root.find("auth")) {
-        config.client_tokens = parse_auth(source, *auth, env, config.secrets);
+        parse_auth(source, *auth, env, config);
     }
     root.read("io_threads", config.io_threads, 1, 64);
     root.read("log_level", config.log_level);
@@ -670,8 +786,8 @@ Config parse_config(const nlohmann::json& document, const std::string& source, c
 
     if (!is_loopback_host(config.listen_host) && !config.insecure_bind && !config.secured()) {
         throw ConfigError(source, "listen.host",
-                          "a non-loopback address needs listen.tls and auth.tokens, or "
-                          "listen.insecure_bind: true");
+                          "a non-loopback address needs listen.tls with auth.tokens or auth.oauth, "
+                          "or listen.insecure_bind: true");
     }
     if (config.admin_enabled && !is_loopback_host(config.admin_host) && !config.admin_insecure_bind) {
         throw ConfigError(source, "admin.host",
@@ -694,6 +810,16 @@ Config load_config_file(const std::filesystem::path& path, const EnvLookup& env)
         throw ConfigError(path.string(), "", std::string("not valid JSON: ") + error.what());
     }
     return parse_config(document, path.string(), env);
+}
+
+std::string oauth_token_type(std::string type) {
+    std::transform(type.begin(), type.end(), type.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    constexpr std::string_view prefix = "application/";
+    if (type.rfind(prefix, 0) == 0) {
+        type.erase(0, prefix.size());
+    }
+    return type;
 }
 
 }  // namespace junction

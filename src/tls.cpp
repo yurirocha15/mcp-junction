@@ -42,8 +42,26 @@ std::shared_ptr<const mcp::TlsClientContext> make_upstream_tls(const Config& con
     }
 }
 
+std::shared_ptr<const mcp::TlsClientContext> make_client_oauth_tls(const Config& config) {
+    if (!config.client_oauth || !config.client_oauth->tls) {
+        return nullptr;
+    }
+    const auto& tls = *config.client_oauth->tls;
+    mcp::TlsClientOptions options;
+    options.use_system_roots = tls.system_roots;
+    options.ca_files = tls.ca_files;
+    options.client_certificate_file = tls.certificate_file;
+    options.client_key_file = tls.key_file;
+    try {
+        return mcp::TlsClientContext::create(options);
+    } catch (const std::exception& error) {
+        throw ConfigError(config.source, "auth.oauth.tls", error.what());
+    }
+}
+
 void check_tls(const Config& config) {
     (void)make_listen_tls(config);
+    (void)make_client_oauth_tls(config);
     for (const auto& upstream : config.upstreams) {
         (void)make_upstream_tls(config, upstream);
     }

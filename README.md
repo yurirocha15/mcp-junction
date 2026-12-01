@@ -17,8 +17,10 @@ on one Streamable HTTP endpoint. It is built on the
   the client credentials grant. For each server it uses revision 2026-07-28, the earlier
   revisions or whichever the server offers.
 - Serves clients over plain HTTP or HTTPS, with optional client certificates, and can require a
-  bearer token from a list of configured tokens. With `--stdio` it serves one client over
-  standard input and output instead, for clients that launch their servers.
+  bearer token: one of a list of configured tokens, or an OAuth access token that an
+  authorization server signed, checked against the server's published keys. With `--stdio` it
+  serves one client over standard input and output instead, for clients that launch their
+  servers.
 - Prefixes every tool and prompt name with the server's id (`files__read_file`), and every
   resource URI and URI template with `mcpj:<server>:` (`mcpj:files:file:///notes.txt`), so
   names from different servers never clash.
@@ -39,19 +41,19 @@ willing to show to your clients' models.
 
 ## Not supported yet
 
-Progress notifications, OAuth for clients, and live catalogs. A server's own requests to the
+Progress notifications and live catalogs. A server's own requests to the
 client (elicitation, sampling, roots) get an error and are never passed on. Resource
 subscriptions and the servers' log notifications are not passed on either.
 
 The gateway listens on a loopback address unless the configuration sets another one with both
-TLS and client tokens, or with `insecure_bind`.
+TLS and client authentication, or with `insecure_bind`.
 
 ## Build
 
 The gateway needs a C++20 compiler, CMake 3.20 or later, Boost 1.74 to 1.90, nlohmann_json
 3.10.5 or later and OpenSSL 3. CI builds it with GCC on Ubuntu 22.04 and 24.04 and with Apple
-Clang on macOS. CMake fetches the SDK at the commit `CMakeLists.txt` names and, on Linux,
-mimalloc 3.7.1, which the gateway program allocates its memory with;
+Clang on macOS. CMake fetches the SDK at the commit `CMakeLists.txt` names, jwt-cpp 0.7.3 and,
+on Linux, mimalloc 3.7.1, which the gateway program allocates its memory with;
 `-DMCP_JUNCTION_MIMALLOC=OFF` keeps the C library's allocator.
 
 ```sh

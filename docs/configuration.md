@@ -15,7 +15,7 @@ applies while it serves.
 | Key | Default | Meaning |
 |---|---|---|
 | `listen` | | The client endpoint, below. |
-| `auth` | | The tokens clients authenticate with, below. |
+| `auth` | | How clients authenticate, below. |
 | `admin` | | The admin endpoint, below. |
 | `io_threads` | `2` | Threads that serve clients and talk to the servers, 1 to 64. |
 | `log_level` | `"info"` | `"debug"`, `"info"`, `"warn"` or `"error"`. |
@@ -44,14 +44,57 @@ applies while it serves.
 
 ## `auth`
 
+A client sends its token as `Authorization: Bearer`. With `auth` set, a request without a token
+the gateway accepts gets HTTP status 401. `auth` holds `tokens`, `oauth` or both; with both, a
+token that is one of `tokens` is accepted as that entry, and any other is checked as an access
+token.
+
 | Key | Default | Meaning |
 |---|---|---|
-| `tokens` | | A list of `{"principal": NAME, "token": VALUE}`. A client sends one of the tokens as `Authorization: Bearer`; other requests get HTTP status 401. |
+| `tokens` | | A list of `{"principal": NAME, "token": VALUE}`, tokens the gateway accepts as they are. |
+| `oauth` | | Accept the access tokens an OAuth authorization server issues, below. |
 
 A token holds at least 16 characters and names a secret like the values of `env` (see Secrets).
 Two entries may share a principal, so a token can be replaced without a gap, but not a token. The
-principal, 1 to 128 printable characters without spaces, appears in the log line of each call the
-token's client makes. A client's session belongs to its principal.
+principal, 1 to 128 printable characters without spaces and not starting with `oauth:`, appears
+in the log line of each call the token's client makes. A client's session belongs to its
+principal.
+
+### `auth.oauth`
+
+The gateway accepts JWT access tokens (RFC 9068) that the issuer signed with one of the keys it
+publishes in its JWKS. It publishes protected resource metadata (RFC 9728) naming the issuer, and
+its 401 answers point to that metadata, so an MCP client finds where to authorize.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `resource` | | The gateway's URL as clients reach it, such as `"https://mcp.example.com/mcp"`. Required. The metadata is served at `/.well-known/oauth-protected-resource` followed by the URL's path. |
+| `issuer` | | The issuer identifier of the authorization server. Required. A token's `iss` must equal it. |
+| `audiences` | `[resource]` | A token's `aud` must hold one of these. |
+| `jwks_uri` | the issuer's | The URL of the issuer's JWKS. Unset, the gateway reads it from the issuer's metadata. |
+| `algorithms` | all | The signature algorithms accepted, from `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `ES512` and `EdDSA` (Ed25519). |
+| `token_types` | `["at+jwt"]` | The `typ` header values accepted: `"at+jwt"`, `"JWT"` or both, regardless of case and of an `application/` prefix. A token without `typ` counts as `JWT`. |
+| `scopes_supported` | `[]` | Scopes the metadata lists. |
+| `required_scopes` | `[]` | Scopes a token must hold in its `scope` or `scp` claim. A token without them gets status 403 with `error="insufficient_scope"`. A token of `auth.tokens` holds them all. |
+| `principal_claim` | `"sub"` | The claim that names the client. Its principal is `oauth:` followed by the claim's text, which may hold up to 256 characters. |
+| `leeway_seconds` | `60` | The clock difference allowed when checking `exp`, `nbf` and `iat`, 0 to 300. |
+| `tls` | | Certificate settings for the issuer and the JWKS, like `upstreams.<id>.tls` without `server_name`. |
+
+`resource`, `issuer` and `jwks_uri` are `https://` URLs, or `http://` URLs of a loopback host.
+Without `jwks_uri`, the gateway reads the issuer's metadata from
+`/.well-known/oauth-authorization-server` (RFC 8414), or else from
+`/.well-known/openid-configuration`. The metadata must name the same issuer, and a `jwks_uri` on
+`https://`, or on the issuer's own origin. The gateway fetches only from the issuer's origin and
+the JWKS URL's origin, and reads documents of up to 256 KiB.
+
+A token must hold `exp`, and its `nbf` and `iat` are checked when it holds them. The gateway uses
+up to 64 RSA, EC (P-256, P-384, P-521) and Ed25519 keys of the JWKS, and skips keys marked for
+another use than signing. It fetches the keys when a token first needs them, again for a key ID
+they do not hold, and again once they are an hour old, and starts at most ten fetches a minute.
+While the gateway holds no keys because none could be fetched, a request whose token needs them
+gets status 500 instead of 401, so clients do not start a new authorization. A token accepted once is accepted again without a
+signature check until it expires, while it is among the 10,000 the gateway remembers. Tokens
+longer than 16 KiB are refused.
 
 ## `admin`
 

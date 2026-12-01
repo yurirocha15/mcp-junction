@@ -83,10 +83,27 @@ FetchContent_MakeAvailable(mcp-cpp-sdk)
 unset(BUILD_TESTING)
 unset(BUILD_EXAMPLES)
 
+if(POLICY CMP0135)
+  cmake_policy(SET CMP0135 NEW)
+endif()
+
+# Verifies the JWT access tokens of auth.oauth. Only the headers are used: the
+# library's own CMake project is not added, and its headers are system headers
+# so the gateway's warning flags do not apply to them.
+FetchContent_Declare(
+  jwt-cpp
+  URL https://github.com/Thalhammer/jwt-cpp/archive/refs/tags/v0.7.3.tar.gz
+  URL_HASH
+    SHA256=d24f49f05e18f283935f511af0f62f73a042d512123a1865a8ce929f56a52735
+  SOURCE_SUBDIR include)
+FetchContent_MakeAvailable(jwt-cpp)
+add_library(junction-jwt INTERFACE)
+target_include_directories(junction-jwt SYSTEM
+                           INTERFACE "${jwt-cpp_SOURCE_DIR}/include")
+target_compile_definitions(junction-jwt INTERFACE JWT_DISABLE_PICOJSON)
+target_link_libraries(junction-jwt INTERFACE OpenSSL::Crypto)
+
 if(MCP_JUNCTION_MIMALLOC)
-  if(POLICY CMP0135)
-    cmake_policy(SET CMP0135 NEW)
-  endif()
   # The program links the object library, which overrides malloc, free and
   # operator new and delete. The static library is built as well: the object
   # library's copy step depends on it.
@@ -123,6 +140,7 @@ add_library(
   src/auth.cpp
   src/catalog.cpp
   src/circuit.cpp
+  src/client_oauth.cpp
   src/config.cpp
   src/gateway.cpp
   src/log.cpp
@@ -140,7 +158,7 @@ find_package(OpenSSL 3 REQUIRED)
 target_link_libraries(
   mcp-junction-core
   PUBLIC mcp::sdk_static
-  PRIVATE OpenSSL::Crypto)
+  PRIVATE OpenSSL::Crypto junction-jwt)
 if(MSVC)
   target_compile_options(mcp-junction-core PRIVATE /W4)
 else()

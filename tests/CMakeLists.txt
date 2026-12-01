@@ -23,13 +23,14 @@ target_link_libraries(junction-fixture PRIVATE mcp::sdk_static)
 add_library(
   junction-test-support STATIC
   support/fixture_server.cpp support/gateway_runner.cpp
-  support/scripted_upstream.cpp support/test_helpers.cpp support/test_pki.cpp)
+  support/scripted_upstream.cpp support/test_helpers.cpp
+  support/test_issuer.cpp support/test_pki.cpp)
 target_include_directories(junction-test-support
                            PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/support")
 target_link_libraries(
   junction-test-support
   PUBLIC mcp-junction-core GTest::gtest
-  PRIVATE OpenSSL::Crypto)
+  PRIVATE OpenSSL::Crypto junction-jwt)
 # Sanitizers keep freed memory aside, so memory bounds hold only without them.
 if(MCP_JUNCTION_SANITIZE OR MCP_JUNCTION_TSAN)
   set(_junction_memory_bounds 0)
@@ -58,8 +59,9 @@ endfunction()
 junction_add_tests(junction-unit-tests unit 300 unit/unit_test.cpp)
 junction_add_tests(junction-integration-tests integration 300
                    integration/integration_test.cpp integration/reload_test.cpp)
-junction_add_tests(junction-security-tests security 300
-                   integration/security_test.cpp)
+junction_add_tests(
+  junction-security-tests security 300 integration/security_test.cpp
+  integration/client_oauth_test.cpp)
 junction_add_tests(junction-observability-tests observability 300
                    integration/observability_test.cpp)
 junction_add_tests(junction-concurrency-tests concurrency 600

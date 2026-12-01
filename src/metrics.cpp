@@ -193,7 +193,7 @@ std::string Metrics::render() const {
                std::to_string(rejected_[r].load()));
     }
     header(out, "junction_auth_failures_total", "counter",
-           "Client requests refused because their bearer token is not a configured one.");
+           "Client requests refused because their bearer token is not accepted.");
     sample(out, "junction_auth_failures_total", "", std::to_string(auth_failures_.load()));
     header(out, "junction_config_reloads_total", "counter",
            "Configuration reloads, applied or refused.");
@@ -201,6 +201,12 @@ std::string Metrics::render() const {
            std::to_string(reloads_[0].load()));
     sample(out, "junction_config_reloads_total", "result=\"refused\"",
            std::to_string(reloads_[1].load()));
+    header(out, "junction_oauth_key_fetches_total", "counter",
+           "Fetches of the OAuth issuer's keys, done or failed.");
+    sample(out, "junction_oauth_key_fetches_total", "result=\"done\"",
+           std::to_string(key_fetches_[0].load()));
+    sample(out, "junction_oauth_key_fetches_total", "result=\"failed\"",
+           std::to_string(key_fetches_[1].load()));
     return out;
 }
 

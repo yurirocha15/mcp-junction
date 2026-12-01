@@ -32,12 +32,13 @@ ConfigChanges compare_configs(const Config& running, const Config& next) {
     note(restart, running.admin_port != next.admin_port, "admin.port");
     note(restart, running.admin_insecure_bind != next.admin_insecure_bind, "admin.insecure_bind");
 
-    // The listener checks tokens only when it started with some.
-    if (running.client_tokens.empty() != next.client_tokens.empty()) {
+    // The listener checks tokens only when it started with authentication.
+    if (running.authenticates() != next.authenticates()) {
         restart.emplace_back("auth.tokens");
     } else {
         note(live, running.client_tokens != next.client_tokens, "auth.tokens");
     }
+    note(restart, running.client_oauth != next.client_oauth, "auth.oauth");
 
     note(restart, running.io_threads != next.io_threads, "io_threads");
     note(live, running.log_level != next.log_level, "log_level");

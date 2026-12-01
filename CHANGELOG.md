@@ -20,3 +20,4 @@ All notable changes to this project are documented in this file. The format foll
 - On SIGHUP the gateway reads its configuration again and applies the log level, client tokens, in-flight limits and call timeout without a restart.
 - On Linux the gateway program allocates memory with mimalloc; `-DMCP_JUNCTION_MIMALLOC=OFF` keeps the C library's allocator.
 - A benchmark of the gateway against direct access, agentgateway and docker/mcp-gateway, in `bench/`.
+- OAuth for clients: the gateway accepts JWT access tokens that the configured issuer signed, checked against its published keys, and publishes protected resource metadata.

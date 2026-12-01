@@ -85,8 +85,9 @@ The endpoint answers `GET` and `HEAD` only.
 | `junction_stdio_children` | | Server processes the gateway launched that are running. |
 | `junction_dropped_notifications_total` | `kind` | Server notifications the gateway does not pass on: `log`, `resource_updated`, `progress`. |
 | `junction_rejected_calls_total` | `reason` | Calls the gateway refused or failed itself: `busy`, `too_large`, `shutting_down`. |
-| `junction_auth_failures_total` | | Client requests refused for a bearer token that is not one of `auth.tokens`. |
+| `junction_auth_failures_total` | | Client requests refused because their bearer token is not accepted. |
 | `junction_config_reloads_total` | `result` | Configuration files read on SIGHUP, by whether the gateway `applied` or `refused` them. |
+| `junction_oauth_key_fetches_total` | `result` | Fetches of the `auth.oauth` issuer's keys, `done` or `failed`. |
 
 ## Logs
 
@@ -96,6 +97,11 @@ fields. Each forwarded call logs a `call` event with `request_id`, `upstream`, `
 `warn` when the call failed. Other events name
 what happened to a server, such as `upstream_ready`, `upstream_restarted`,
 `upstream_circuit_opened` or `upstream_rebuild_scheduled`.
+
+With `auth.oauth`, `oauth_keys_fetched` names the JWKS URL and the number of keys read, and
+`oauth_keys_failed` (at `warn`) the error of a fetch that failed. `oauth_key_skipped` names a key
+of the JWKS the gateway cannot use and why, and `oauth_keys_truncated` reports a JWKS of more than
+64 keys. At `debug` level, `oauth_token_refused` gives the reason a token was refused.
 
 ## Reload
 

@@ -570,6 +570,88 @@ TEST(ConfigReload, ComparesKeyByKey) {
         Keys{"upstreams.more"});
 }
 
+TEST(ClientOAuthConfig, DefaultsAndRefusals) {
+    const auto with_oauth = [](const std::function<void(nlohmann::json&)>& edit) {
+        nlohmann::json document = one_upstream();
+        nlohmann::json oauth = {{"resource", "https://mcp.example.com/mcp"},
+                                {"issuer", "https://auth.example.com/tenant"}};
+        edit(oauth);
+        document["auth"] = {{"oauth", std::move(oauth)}};
+        return document;
+    };
+    const auto refused_key = [](const nlohmann::json& document) -> std::string {
+        try {
+            (void)parse_config(document, "a.json", fake_env({}));
+        } catch (const ConfigError& error) {
+            return error.key();
+        }
+        return "accepted";
+    };
+
+    const auto config = parse_config(with_oauth([](nlohmann::json&) {}), "a.json", fake_env({}));
+    ASSERT_TRUE(config.client_oauth);
+    const auto& oauth = *config.client_oauth;
+    EXPECT_EQ(oauth.audiences, std::vector<std::string>{"https://mcp.example.com/mcp"});
+    EXPECT_EQ(oauth.algorithms.size(), g_OAUTH_ALGORITHMS.size());
+    EXPECT_EQ(oauth.token_types, std::vector<std::string>{"at+jwt"});
+    EXPECT_EQ(oauth.principal_claim, "sub");
+    EXPECT_EQ(oauth.leeway, std::chrono::seconds(60));
+    EXPECT_TRUE(config.client_tokens.empty());
+    EXPECT_TRUE(config.authenticates());
+
+    const auto types = parse_config(
+        with_oauth([](nlohmann::json& o) { o["token_types"] = {"application/AT+JWT", "JWT"}; }),
+        "a.json", fake_env({}));
+    EXPECT_EQ(types.client_oauth->token_types, (std::vector<std::string>{"at+jwt", "jwt"}));
+
+    using Edit = std::function<void(nlohmann::json&)>;
+    const std::vector<std::pair<std::string, Edit>> refusals = {
+        {"auth.oauth.resource",
+         [](nlohmann::json& o) { o["resource"] = "http://mcp.example.com/mcp"; }},
+        {"auth.oauth.issuer", [](nlohmann::json& o) { o["issuer"] = "https://auth.example.com/?x=1"; }},
+        {"auth.oauth.issuer", [](nlohmann::json& o) { o.erase("issuer"); }},
+        {"auth.oauth.audiences", [](nlohmann::json& o) { o["audiences"] = nlohmann::json::array(); }},
+        {"auth.oauth.jwks_uri", [](nlohmann::json& o) { o["jwks_uri"] = "ftp://auth.example.com/k"; }},
+        {"auth.oauth.algorithms", [](nlohmann::json& o) { o["algorithms"] = {"RS256", "HS256"}; }},
+        {"auth.oauth.algorithms", [](nlohmann::json& o) { o["algorithms"] = {"none"}; }},
+        {"auth.oauth.token_types", [](nlohmann::json& o) { o["token_types"] = {"id+jwt"}; }},
+        {"auth.oauth.required_scopes", [](nlohmann::json& o) { o["required_scopes"] = {"a b"}; }},
+        {"auth.oauth.scopes_supported", [](nlohmann::json& o) { o["scopes_supported"] = {""}; }},
+        {"auth.oauth.principal_claim", [](nlohmann::json& o) { o["principal_claim"] = ""; }},
+        {"auth.oauth.leeway_seconds", [](nlohmann::json& o) { o["leeway_seconds"] = 301; }},
+        {"auth.oauth.tls.server_name",
+         [](nlohmann::json& o) { o["tls"] = {{"server_name", "auth.internal"}}; }},
+        {"auth.oauth.client_id", [](nlohmann::json& o) { o["client_id"] = "x"; }},
+    };
+    for (const auto& [key, edit] : refusals) {
+        EXPECT_EQ(refused_key(with_oauth(edit)), key);
+    }
+    nlohmann::json empty = one_upstream();
+    empty["auth"] = nlohmann::json::object();
+    EXPECT_EQ(refused_key(empty), "auth");
+    nlohmann::json reserved = one_upstream();
+    reserved["auth"] = {{"tokens", {{{"principal", "oauth:ops"}, {"token", "token-0123456789ab"}}}}};
+    EXPECT_EQ(refused_key(reserved), "auth.tokens[0].principal");
+
+    // TLS with OAuth alone allows a non-loopback address.
+    auto remote = with_oauth([](nlohmann::json&) {});
+    remote["listen"] = {{"host", "0.0.0.0"},
+                        {"tls", {{"certificate_file", "cert.pem"}, {"key_file", "key.pem"}}}};
+    EXPECT_EQ(refused_key(remote), "accepted");
+
+    // OAuth settings take a restart; tokens beside them change while serving.
+    const auto running = parse_config(with_oauth([](nlohmann::json&) {}), "a.json", fake_env({}));
+    auto tokens = with_oauth([](nlohmann::json&) {});
+    tokens["auth"]["tokens"] = {{{"principal", "ops"}, {"token", "token-0123456789ab"}}};
+    const auto added = compare_configs(running, parse_config(tokens, "a.json", fake_env({})));
+    EXPECT_EQ(added.live, std::vector<std::string>{"auth.tokens"});
+    EXPECT_TRUE(added.restart.empty());
+    const auto changed = compare_configs(
+        running, parse_config(with_oauth([](nlohmann::json& o) { o["leeway_seconds"] = 5; }), "a.json",
+                              fake_env({})));
+    EXPECT_EQ(changed.restart, std::vector<std::string>{"auth.oauth"});
+}
+
 TEST(OAuthConfig, KeysAreCheckedAndSecretsKept) {
     const auto env = fake_env({{"SECRET", "oauth-secret-value-0123"}});
     const auto remote = [](nlohmann::json oauth, const std::string& url) {

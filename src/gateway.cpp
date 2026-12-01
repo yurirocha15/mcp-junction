@@ -3,6 +3,7 @@
 #include "admin.hpp"
 #include "auth.hpp"
 #include "catalog.hpp"
+#include "client_oauth.hpp"
 #include "log.hpp"
 #include "sanitize.hpp"
 #include "tls.hpp"
@@ -184,7 +185,21 @@ void Gateway::run() {
         if (listen_tls_) {
             manager.set_tls(listen_tls_);
         }
-        if (!config_.client_tokens.empty()) {
+        if (config_.client_oauth) {
+            const auto& oauth = *config_.client_oauth;
+            oauth_ = std::make_shared<ClientTokenChecker>(oauth, make_client_oauth_tls(config_),
+                                                          *logger_, *metrics_);
+            oauth_->start(manager.get_executor());
+            manager.set_protected_resource_metadata(oauth_->metadata());
+            if (!oauth.required_scopes.empty()) {
+                manager.set_scope_requirements([scopes = oauth.required_scopes](
+                                                   const mcp::ScopeRequestContext&) { return scopes; });
+            }
+            // Configured tokens are checked first, then the token is read as an access token.
+            manager.set_async_bearer_token_validator([this, checker = oauth_](std::string token) {
+                return checker->check(std::move(token), tokens());
+            });
+        } else if (!config_.client_tokens.empty()) {
             manager.set_bearer_token_validator([this](std::string_view token) {
                 auto validation = tokens()->check(token);
                 if (!validation.accepted) {
@@ -205,8 +220,8 @@ void Gateway::run() {
     if (config_.insecure_bind && !is_loopback_host(host) && !config_.secured()) {
         logger_->warn("insecure_bind",
                       {{"host", host},
-                       {"note", config_.client_tokens.empty() ? "clients are not authenticated"
-                                                              : "client tokens travel without TLS"}});
+                       {"note", !config_.authenticates() ? "clients are not authenticated"
+                                                         : "client tokens travel without TLS"}});
     }
     server_.run_http(host, config_.listen_port, options);
 }
@@ -940,6 +955,9 @@ mcp::Task<void> Gateway::shutdown() {
         }
     }
     cancel_hangup_wait();
+    if (oauth_) {
+        oauth_->stop();
+    }
     // The admin listener's acceptor belongs to the event loop, which run_http() destroys when it
     // returns: it is closed and released here, while the loop still runs.
     if (admin_) {
@@ -981,6 +999,9 @@ void Gateway::close_now() {
         upstreams = upstreams_;
     }
     cancel_hangup_wait();
+    if (oauth_) {
+        oauth_->stop();
+    }
     if (admin_) {
         admin_->close();
         admin_.reset();
