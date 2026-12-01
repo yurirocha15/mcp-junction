@@ -19,6 +19,10 @@ add_executable(junction-fixture fixtures/fixture_main.cpp
 target_include_directories(junction-fixture
                            PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/support")
 target_link_libraries(junction-fixture PRIVATE mcp::sdk_static)
+# The tests ask and answer the questions of earlier protocol revisions, which
+# the SDK marks deprecated.
+target_compile_definitions(junction-fixture
+                           PRIVATE MCP_DISABLE_DEPRECATION_ATTRIBUTES)
 
 add_library(
   junction-test-support STATIC
@@ -39,7 +43,8 @@ else()
 endif()
 target_compile_definitions(
   junction-test-support
-  PUBLIC JUNCTION_MEMORY_BOUNDS=${_junction_memory_bounds}
+  PUBLIC MCP_DISABLE_DEPRECATION_ATTRIBUTES
+         JUNCTION_MEMORY_BOUNDS=${_junction_memory_bounds}
          JUNCTION_FIXTURE_PROGRAM="$<TARGET_FILE:junction-fixture>"
          JUNCTION_BINARY="$<TARGET_FILE:mcp-junction>"
          JUNCTION_TEST_DIR="${CMAKE_CURRENT_BINARY_DIR}")
