@@ -37,10 +37,12 @@ A failed `tools/call` returns a result with `isError: true` whose text starts wi
 | `shutting down` | The call arrived as the gateway began to shut down, before it was sent to the server. |
 | `cancelled` | The client cancelled the call. The client does not read this result. |
 
-A failed `prompts/get`, `resources/read` or `completion/complete` returns JSON-RPC error -32603, as
-does completion for a prompt the gateway does not list. An unknown tool or prompt name returns
--32602. An unknown resource URI returns -32602 to clients of revision 2026-07-28 and -32002 to
-clients of earlier revisions.
+A failed `prompts/get`, `resources/read` or `completion/complete` returns JSON-RPC error -32603,
+with the text of the table above. When the server refused the request's params, with -32602, the
+client gets -32602 as well. An unknown tool or prompt name, and completion for a prompt or
+resource template the gateway does not list, return -32602. A resource URI that the gateway does
+not list, or whose server answers that it does not have it, returns -32602 with the URI in `data`
+to clients of revision 2026-07-28, and -32002 to clients of earlier revisions.
 
 A launched server that sends a message larger than the limit is stopped and started again, and
 its calls in progress fail as `upstream unavailable`.

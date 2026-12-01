@@ -352,55 +352,78 @@ TEST(InputRequired, UpstreamQuestionIsRefusedAndNeverForwarded) {
 
 TEST(PromptsAndResources, ForwardedAndMapped) {
     HttpFixture upstream;
-    GatewayRunner runner(test_config({{"web", http_upstream(upstream.url(), "modern")}}));
     const std::string readme = "mcpj:web:fixture://doc/readme";
-    for (const bool modern : {true, false}) {
-        auto client = connect_client(runner.url(), modern);
-        const auto prompts = client->sync().list_prompts();
-        std::set<std::string> prompt_names;
-        for (const auto& prompt : prompts.prompts) {
-            prompt_names.insert(prompt.name);
-        }
-        EXPECT_EQ(prompt_names, (std::set<std::string>{"web__greet", "web__broken"}));
-        const auto greeting = client->sync().get_prompt("web__greet", {{"name", "Ada"}});
-        ASSERT_EQ(greeting.messages.size(), 1U);
-        EXPECT_EQ(nlohmann::json(greeting.messages[0].content).value("text", ""), "Hello, Ada");
-        try {
-            (void)client->sync().get_prompt("web__broken");
-            ADD_FAILURE() << "the broken prompt succeeded";
-        } catch (const mcp::McpError& error) {
-            EXPECT_EQ(error.code(), -32603);
-        }
+    for (const char* era : {"modern", "legacy"}) {
+        SCOPED_TRACE(era);
+        GatewayRunner runner(test_config({{"web", http_upstream(upstream.url(), era)}}));
+        for (const bool modern : {true, false}) {
+            auto client = connect_client(runner.url(), modern);
+            const auto prompts = client->sync().list_prompts();
+            std::set<std::string> prompt_names;
+            for (const auto& prompt : prompts.prompts) {
+                prompt_names.insert(prompt.name);
+            }
+            EXPECT_EQ(prompt_names, (std::set<std::string>{"web__greet", "web__broken"}));
+            const auto greeting = client->sync().get_prompt("web__greet", {{"name", "Ada"}});
+            ASSERT_EQ(greeting.messages.size(), 1U);
+            EXPECT_EQ(nlohmann::json(greeting.messages[0].content).value("text", ""), "Hello, Ada");
+            try {
+                (void)client->sync().get_prompt("web__broken");
+                ADD_FAILURE() << "the broken prompt succeeded";
+            } catch (const mcp::McpError& error) {
+                EXPECT_EQ(error.code(), -32603);
+            }
 
-        const auto resources = client->sync().list_resources();
-        std::set<std::string> uris;
-        for (const auto& resource : resources.resources) {
-            uris.insert(resource.uri);
-        }
-        EXPECT_TRUE(uris.contains(readme));
-        EXPECT_TRUE(uris.contains("mcpj:web:fixture://doc/parts"));
-        const auto read = client->sync().read_resource(readme);
-        ASSERT_EQ(read.contents.size(), 1U);
-        const nlohmann::json first = read.contents[0];
-        EXPECT_EQ(first.value("uri", ""), readme);
-        EXPECT_EQ(first.value("text", ""), "readme text");
-        const auto parts = client->sync().read_resource("mcpj:web:fixture://doc/parts");
-        ASSERT_EQ(parts.contents.size(), 2U);
-        EXPECT_EQ(nlohmann::json(parts.contents[0]).value("uri", ""), "mcpj:web:fixture://doc/parts#1");
-        EXPECT_EQ(nlohmann::json(parts.contents[1]).value("uri", ""), "mcpj:web:fixture://doc/parts#2");
-        try {
-            (void)client->sync().read_resource("mcpj:web:fixture://doc/broken");
-            ADD_FAILURE() << "the broken resource succeeded";
-        } catch (const mcp::McpError& error) {
-            EXPECT_EQ(error.code(), -32603);
-        }
-        try {
-            (void)client->sync().read_resource("mcpj:web:missing");
-            ADD_FAILURE() << "an unknown resource was read";
-        } catch (const mcp::McpError& error) {
-            EXPECT_EQ(error.code(), modern ? -32602 : -32002);
-            ASSERT_TRUE(error.data());
-            EXPECT_EQ(error.data()->value("uri", ""), "mcpj:web:missing");
+            const auto resources = client->sync().list_resources();
+            std::set<std::string> uris;
+            for (const auto& resource : resources.resources) {
+                uris.insert(resource.uri);
+            }
+            EXPECT_TRUE(uris.contains(readme));
+            EXPECT_TRUE(uris.contains("mcpj:web:fixture://doc/parts"));
+            const auto read = client->sync().read_resource(readme);
+            ASSERT_EQ(read.contents.size(), 1U);
+            const nlohmann::json first = read.contents[0];
+            EXPECT_EQ(first.value("uri", ""), readme);
+            EXPECT_EQ(first.value("text", ""), "readme text");
+            const auto parts = client->sync().read_resource("mcpj:web:fixture://doc/parts");
+            ASSERT_EQ(parts.contents.size(), 2U);
+            EXPECT_EQ(nlohmann::json(parts.contents[0]).value("uri", ""),
+                      "mcpj:web:fixture://doc/parts#1");
+            EXPECT_EQ(nlohmann::json(parts.contents[1]).value("uri", ""),
+                      "mcpj:web:fixture://doc/parts#2");
+            try {
+                (void)client->sync().read_resource("mcpj:web:fixture://doc/broken");
+                ADD_FAILURE() << "the broken resource succeeded";
+            } catch (const mcp::McpError& error) {
+                EXPECT_EQ(error.code(), -32603);
+            }
+            try {
+                (void)client->sync().read_resource("mcpj:web:missing");
+                ADD_FAILURE() << "an unknown resource was read";
+            } catch (const mcp::McpError& error) {
+                EXPECT_EQ(error.code(), modern ? -32602 : -32002);
+                ASSERT_TRUE(error.data());
+                EXPECT_EQ(error.data()->value("uri", ""), "mcpj:web:missing");
+            }
+            // An upstream's refusal of the request's params, and its answer that a resource is
+            // missing, reach the client as the gateway's own refusals do.
+            try {
+                (void)client->sync().get_prompt("web__greet", {{"name", ""}});
+                ADD_FAILURE() << "an empty name was accepted";
+            } catch (const mcp::McpError& error) {
+                EXPECT_EQ(error.code(), -32602);
+                EXPECT_NE(error.message().find("must not be empty"), std::string::npos)
+                    << error.message();
+            }
+            try {
+                (void)client->sync().read_resource("mcpj:web:fixture://doc/gone");
+                ADD_FAILURE() << "a missing resource was read";
+            } catch (const mcp::McpError& error) {
+                EXPECT_EQ(error.code(), modern ? -32602 : -32002);
+                ASSERT_TRUE(error.data());
+                EXPECT_EQ(error.data()->value("uri", ""), "mcpj:web:fixture://doc/gone");
+            }
         }
     }
 }
@@ -555,6 +578,17 @@ TEST(Completion, ForwardsPromptCompletionsWithTheUpstreamName) {
             const auto result = client->sync().complete(params);
             EXPECT_EQ(result.completion.values, (std::vector<std::string>{"albert", "alice"}));
             EXPECT_EQ(result.completion.total, 2);
+            // The upstream's refusal of an argument it does not know is passed on.
+            auto wrong = params;
+            wrong.argument = {"mood", "a"};
+            try {
+                (void)client->sync().complete(wrong);
+                ADD_FAILURE() << "an unknown argument completed";
+            } catch (const mcp::McpError& error) {
+                EXPECT_EQ(error.code(), mcp::constants::jsonrpc::g_INVALID_PARAMS);
+                EXPECT_NE(error.message().find("no argument mood"), std::string::npos)
+                    << error.message();
+            }
         }
         // An upstream that does not complete gets no request and gives no values.
         mcp::CompleteParams quiet;
@@ -569,11 +603,11 @@ TEST(Completion, ForwardsPromptCompletionsWithTheUpstreamName) {
             (void)client->sync().complete(resource);
             ADD_FAILURE() << "an unknown resource template completed";
         } catch (const mcp::McpError& error) {
+            EXPECT_EQ(error.code(), mcp::constants::jsonrpc::g_INVALID_PARAMS);
             EXPECT_NE(error.message().find("Unknown resource template"), std::string::npos)
                 << error.message();
         }
-        // A prompt the gateway does not list fails; the SDK answers a completion handler's
-        // exception with -32603.
+        // A prompt the gateway does not list is refused as invalid params.
         mcp::CompleteParams unknown;
         unknown.ref = mcp::PromptReference{"ref/prompt", "mod__nothing"};
         unknown.argument = {"name", "al"};
@@ -581,11 +615,11 @@ TEST(Completion, ForwardsPromptCompletionsWithTheUpstreamName) {
             (void)client->sync().complete(unknown);
             ADD_FAILURE() << "an unknown prompt completed";
         } catch (const mcp::McpError& error) {
-            EXPECT_EQ(error.code(), mcp::constants::jsonrpc::g_INTERNAL_ERROR);
+            EXPECT_EQ(error.code(), mcp::constants::jsonrpc::g_INVALID_PARAMS);
             EXPECT_NE(error.message().find("Unknown prompt"), std::string::npos) << error.message();
         }
     }
-    EXPECT_EQ(upstream.state().completions.load(), 4U);
+    EXPECT_EQ(upstream.state().completions.load(), 8U);
     EXPECT_EQ(without.state().completions.load(), 0U);
     EXPECT_EQ(runner.gateway().metrics().upstream("mod").calls_of(Method::eCompletion, Outcome::eOk),
               2U);

@@ -104,6 +104,13 @@ class Gateway {
     struct Route;
     struct Forwarded;
     class WatchGuard;
+    /// Answers a forwarded request that failed. An upstream that names the request's params as
+    /// invalid has that code passed on, so the client learns its request is at fault; every other
+    /// failure is an internal error.
+    [[noreturn]] static void fail(const Forwarded& forwarded);
+    /// Answers a read of @p uri, which no upstream has, as the SDK answers an unknown resource.
+    [[noreturn]] static void resource_not_found(const mcp::Context& context, const std::string& uri,
+                                                const std::string& text);
     /// A call in flight upstream for a client request, and the token that cancels it.
     struct Watched {
         const mcp::Context* context;

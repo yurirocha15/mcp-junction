@@ -1,10 +1,12 @@
 #include "fixture_server.hpp"
 
 #include <mcp/core/async.hpp>
+#include <mcp/core/constants.hpp>
 #include <mcp/protocol/completion.hpp>
 #include <mcp/protocol/elicitation.hpp>
 #include <mcp/protocol/sampling.hpp>
 #include <mcp/server/http_run_options.hpp>
+#include <mcp/server/request_error.hpp>
 #include <mcp/transport/http_session_manager.hpp>
 #include <mcp/transport/tls.hpp>
 
@@ -209,7 +211,11 @@ void add_fixture_features(mcp::Server& server, std::shared_ptr<FixtureState> sta
                 const auto* prompt = std::get_if<mcp::PromptReference>(&params.ref);
                 const auto* item = std::get_if<mcp::ResourceTemplateReference>(&params.ref);
                 std::vector<const char*> candidates;
-                if (prompt != nullptr && prompt->name == "greet" && params.argument.name == "name") {
+                if (prompt != nullptr && prompt->name == "greet" && params.argument.name != "name") {
+                    throw mcp::RequestError(mcp::constants::jsonrpc::g_INVALID_PARAMS,
+                                            "greet has no argument " + params.argument.name);
+                }
+                if (prompt != nullptr && prompt->name == "greet") {
                     candidates = {"albert", "alice", "bob"};
                 } else if (item != nullptr && item->uri == "fixture://item/{id}" &&
                            params.argument.name == "id") {
@@ -236,6 +242,10 @@ void add_fixture_features(mcp::Server& server, std::shared_ptr<FixtureState> sta
             [](mcp::Context&, nlohmann::json params) -> mcp::Task<nlohmann::json> {
                 const std::string name =
                     params.value("arguments", nlohmann::json::object()).value("name", "nobody");
+                if (name.empty()) {
+                    throw mcp::RequestError(mcp::constants::jsonrpc::g_INVALID_PARAMS,
+                                            "the name argument must not be empty");
+                }
                 nlohmann::json messages = nlohmann::json::array();
                 messages.push_back(
                     {{"role", "user"}, {"content", {{"type", "text"}, {"text", "Hello, " + name}}}});
@@ -270,6 +280,14 @@ void add_fixture_features(mcp::Server& server, std::shared_ptr<FixtureState> sta
                 contents.push_back({{"uri", "fixture://doc/parts#1"}, {"text", "one"}});
                 contents.push_back({{"uri", "fixture://doc/parts#2"}, {"text", "two"}});
                 co_return nlohmann::json{{"contents", std::move(contents)}};
+            });
+        nlohmann::json gone = {{"uri", "fixture://doc/gone"}, {"name", "gone"}};
+        server.add_resource<nlohmann::json, nlohmann::json>(
+            gone.get<mcp::Resource>(), [](mcp::Context&, nlohmann::json) -> mcp::Task<nlohmann::json> {
+                throw mcp::RequestError(mcp::constants::jsonrpc::g_RESOURCE_NOT_FOUND,
+                                        "the document is gone",
+                                        nlohmann::json{{"uri", "fixture://doc/gone"}});
+                co_return nlohmann::json::object();
             });
         nlohmann::json broken = {{"uri", "fixture://doc/broken"}, {"name", "broken"}};
         server.add_resource<nlohmann::json, nlohmann::json>(

@@ -15,6 +15,7 @@
 #include <mcp/client/error.hpp>
 #include <mcp/core/constants.hpp>
 #include <mcp/server/http_run_options.hpp>
+#include <mcp/server/request_error.hpp>
 #include <mcp/transport/http_session_manager.hpp>
 #include <mcp/transport/stdio.hpp>
 #include <mcp/transport/transport.hpp>
@@ -115,7 +116,26 @@ struct Gateway::Forwarded {
     Outcome outcome = Outcome::eOk;
     nlohmann::json result;
     nlohmann::json detail;
+    /// The JSON-RPC error code the upstream answered with, for Outcome::eUpstreamError.
+    int code = 0;
 };
+
+void Gateway::resource_not_found(const mcp::Context& context, const std::string& uri,
+                                 const std::string& text) {
+    // Revision 2026-07-28 names a missing resource with invalid params, earlier revisions with
+    // a code of their own; the client's revision decides.
+    throw mcp::RequestError(context.request_meta() != nullptr
+                                ? mcp::constants::jsonrpc::g_INVALID_PARAMS
+                                : mcp::constants::jsonrpc::g_RESOURCE_NOT_FOUND,
+                            text, nlohmann::json{{"uri", uri}});
+}
+
+void Gateway::fail(const Forwarded& forwarded) {
+    if (forwarded.code == mcp::constants::jsonrpc::g_INVALID_PARAMS) {
+        throw mcp::RequestError(forwarded.code, forwarded.detail.get<std::string>());
+    }
+    throw std::runtime_error(forwarded.detail.get<std::string>());
+}
 
 /// Watches one call while it is upstream.
 class Gateway::WatchGuard {
@@ -674,6 +694,9 @@ mcp::Task<Gateway::Forwarded> Gateway::forward(std::shared_ptr<const Route> rout
                                         ? Outcome::eCancelled
                                         : classify(error);
                 forwarded.detail = error.message();
+                if (forwarded.outcome == Outcome::eUpstreamError) {
+                    forwarded.code = error.code();
+                }
             } catch (const std::exception& error) {
                 forwarded.outcome = Outcome::eUpstreamError;
                 forwarded.detail = error.what();
@@ -794,7 +817,7 @@ mcp::Task<nlohmann::json> Gateway::forward_prompt(std::shared_ptr<const Route> r
     Forwarded forwarded =
         co_await forward(route, Method::ePromptsGet, std::move(upstream_params), &context);
     if (is_failure(forwarded.outcome)) {
-        throw std::runtime_error(forwarded.detail.get<std::string>());
+        fail(forwarded);
     }
     sanitize_result(forwarded.result);
     co_return std::move(forwarded.result);
@@ -809,7 +832,11 @@ mcp::Task<nlohmann::json> Gateway::forward_resource(std::shared_ptr<const Route>
     Forwarded forwarded =
         co_await forward(route, Method::eResourcesRead, std::move(upstream_params), &context);
     if (is_failure(forwarded.outcome)) {
-        throw std::runtime_error(forwarded.detail.get<std::string>());
+        if (forwarded.code == mcp::constants::jsonrpc::g_RESOURCE_NOT_FOUND ||
+            forwarded.code == mcp::constants::jsonrpc::g_INVALID_PARAMS) {
+            resource_not_found(context, route->listed, forwarded.detail.get<std::string>());
+        }
+        fail(forwarded);
     }
     sanitize_result(forwarded.result);
     map_content_uris(forwarded.result, route->upstream->id());
@@ -836,7 +863,8 @@ mcp::Task<nlohmann::json> Gateway::forward_template_read(std::shared_ptr<const R
                                                          nlohmann::json params) {
     auto read = template_read_route(*route, params);
     if (!read) {
-        throw std::runtime_error("the URI names no resource of this template's server");
+        resource_not_found(context, params.value("uri", ""),
+                           "the URI names no resource of this template's server");
     }
     co_return co_await forward_resource(std::move(read), context, std::move(params));
 }
@@ -857,7 +885,8 @@ mcp::Task<mcp::CompleteResult> Gateway::complete(const mcp::CompleteParams& para
         }
     }
     if (!route) {
-        throw std::runtime_error(prompt != nullptr ? "Unknown prompt" : "Unknown resource template");
+        throw mcp::RequestError(mcp::constants::jsonrpc::g_INVALID_PARAMS,
+                                prompt != nullptr ? "Unknown prompt" : "Unknown resource template");
     }
     if (!route->upstream->completes()) {
         co_return no_completions();
@@ -868,7 +897,7 @@ mcp::Task<mcp::CompleteResult> Gateway::complete(const mcp::CompleteParams& para
     Forwarded forwarded =
         co_await forward(route, Method::eCompletion, std::move(upstream_params), nullptr);
     if (is_failure(forwarded.outcome)) {
-        throw std::runtime_error(forwarded.detail.get<std::string>());
+        fail(forwarded);
     }
     const auto completion = forwarded.result.find("completion");
     if (completion == forwarded.result.end() || !completion->is_object()) {
