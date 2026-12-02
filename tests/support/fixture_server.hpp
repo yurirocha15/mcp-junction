@@ -51,15 +51,20 @@ struct FixtureState {
     std::atomic<std::uint64_t> completions{0};
     std::atomic<std::uint64_t> annotated{0};
     std::atomic<std::uint64_t> reads{0};
+    std::atomic<std::uint64_t> progress_calls{0};
+    /// `progress` calls whose request carried a progress token.
+    std::atomic<std::uint64_t> progress_tokens{0};
 };
 
 /// Registers the fixture's tools, prompts and resources on @p server:
 /// - tools `echo` {text}, `blob` {bytes}, `slow` {ms}, `count`, `env`, `crash`, `ask` {kind},
 ///   `log`, `sentinel`, `structured`, `annotated` {region, text} (with an `x-mcp-header`
-///   annotation on `region`), `notify_changed`, `say_env` {name}, and `t0`... when asked;
+///   annotation on `region`), `notify_changed`, `say_env` {name}, `progress` {steps}, and
+///   `t0`... when asked;
 /// - prompts `greet` {name} and `broken`, and completions for `greet`'s `name` argument;
-/// - resources `fixture://doc/readme`, `fixture://doc/parts` and `fixture://doc/broken`, and the
-///   template `fixture://item/{id}`, with completions for `id`.
+/// - resources `fixture://doc/readme`, `fixture://doc/parts`, `fixture://doc/gone` (whose read
+///   answers that it does not exist) and `fixture://doc/broken`, and the template
+///   `fixture://item/{id}`, with completions for `id`.
 void add_fixture_features(mcp::Server& server, std::shared_ptr<FixtureState> state,
                           const FixtureOptions& options);
 

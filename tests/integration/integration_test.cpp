@@ -5,19 +5,30 @@
 #include <mcp/client/request_options.hpp>
 #include <mcp/core/constants.hpp>
 #include <mcp/protocol/completion.hpp>
+#include <mcp/protocol/elicitation.hpp>
+#include <mcp/protocol/roots.hpp>
+#include <mcp/protocol/sampling.hpp>
+
+#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/this_coro.hpp>
+#include <boost/asio/use_awaitable.hpp>
 
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <future>
+#include <mutex>
 #include <set>
+#include <string>
 #include <thread>
+#include <vector>
 
 namespace junction::test {
 namespace {
 
-constexpr std::size_t g_FIXTURE_TOOLS = 13;  // echo ... say_env, without t0...
+constexpr std::size_t g_FIXTURE_TOOLS = 14;  // echo ... progress, without t0...
 
 TEST(StaticCatalogPaging, WalksThousandEntriesOnce) {
     FixtureOptions options;
@@ -296,7 +307,48 @@ TEST(EraPairs, ForwardedCallsExecuteExactlyOnce) {
     }
 }
 
-TEST(InputRequired, UpstreamQuestionIsRefusedAndNeverForwarded) {
+/// Waits @p delay on the coroutine's executor.
+mcp::Task<void> pause(std::chrono::milliseconds delay) {
+    if (delay.count() > 0) {
+        auto executor = co_await boost::asio::this_coro::executor;
+        boost::asio::steady_timer timer(executor, delay);
+        co_await timer.async_wait(boost::asio::use_awaitable);
+    }
+}
+
+/// A connected client that declares elicitation, sampling and roots, answers each question after
+/// @p delay and counts the questions in @p asked.
+std::unique_ptr<mcp::Client> answering_client(const std::string& url, bool modern,
+                                              std::atomic<int>& asked,
+                                              std::chrono::milliseconds delay = {}) {
+    auto client = std::make_unique<mcp::Client>(mcp::Endpoint::http(url), client_options(modern));
+    client->on_elicitation(
+        [&asked, delay](const mcp::ElicitRequestParams&) -> mcp::Task<mcp::ElicitResult> {
+            asked.fetch_add(1);
+            co_await pause(delay);
+            co_return nlohmann::json{{"action", "accept"}, {"content", {{"name", "Ada"}}}}
+                .get<mcp::ElicitResult>();
+        });
+    client->on_sampling(
+        [&asked, delay](const mcp::CreateMessageRequestParams&) -> mcp::Task<mcp::CreateMessageResult> {
+            asked.fetch_add(1);
+            co_await pause(delay);
+            co_return nlohmann::json{{"role", "assistant"},
+                                     {"content", {{"type", "text"}, {"text", "sampled"}}},
+                                     {"model", "test-model"}}
+                .get<mcp::CreateMessageResult>();
+        });
+    client->on_roots_list([&asked, delay](const nlohmann::json&) -> mcp::Task<mcp::ListRootsResult> {
+        asked.fetch_add(1);
+        co_await pause(delay);
+        co_return nlohmann::json{{"roots", {{{"uri", "file:///work"}, {"name", "work"}}}}}
+            .get<mcp::ListRootsResult>();
+    });
+    client->sync().connect("junction-test", "1.0");
+    return client;
+}
+
+TEST(InputRequired, QuestionsReachAClientThatDeclaresThem) {
     FixtureOptions modern_only;
     modern_only.legacy = false;
     HttpFixture modern(modern_only);
@@ -306,35 +358,41 @@ TEST(InputRequired, UpstreamQuestionIsRefusedAndNeverForwarded) {
     GatewayRunner runner(test_config({{"mod", http_upstream(modern.url(), "modern")},
                                       {"leg", http_upstream(legacy.url(), "legacy")}}));
     for (const bool downstream_modern : {true, false}) {
+        SCOPED_TRACE(downstream_modern ? "a 2026-07-28 client" : "a legacy client");
         std::atomic<int> asked{0};
-        auto client = std::make_unique<mcp::Client>(mcp::Endpoint::http(runner.url()),
-                                                    client_options(downstream_modern));
-        client->on_elicitation(
-            [&asked](const mcp::ElicitRequestParams&) -> mcp::Task<mcp::ElicitResult> {
-                asked.fetch_add(1);
-                co_return mcp::ElicitResult{};
-            });
-        client->on_roots_list([&asked](const nlohmann::json&) -> mcp::Task<mcp::ListRootsResult> {
-            asked.fetch_add(1);
-            co_return mcp::ListRootsResult{};
-        });
-        client->on_sampling(
-            [&asked](const mcp::CreateMessageRequestParams&) -> mcp::Task<mcp::CreateMessageResult> {
-                asked.fetch_add(1);
-                co_return mcp::CreateMessageResult{};
-            });
-        client->sync().connect("junction-test", "1.0");
-        for (const char* upstream : {"mod", "leg"}) {
-            for (const char* kind : {"elicit", "sample", "roots"}) {
-                const auto outcome =
-                    call_tool(*client, std::string(upstream) + "__ask", {{"kind", kind}});
-                EXPECT_TRUE(outcome.is_error || outcome.threw)
-                    << upstream << " " << kind << " downstream modern=" << downstream_modern << ": "
-                    << outcome.text;
-                EXPECT_NE(outcome.text, "answered");
-            }
+        auto client = answering_client(runner.url(), downstream_modern, asked);
+        // A server of revision 2026-07-28 asks in the answer to the call, and the gateway asks the
+        // client in turn.
+        for (const auto& [kind, answer] : std::vector<std::pair<std::string, std::string>>{
+                 {"elicit", "\"Ada\""}, {"sample", "\"sampled\""}, {"roots", "file:///work"}}) {
+            const auto outcome = call_tool(*client, "mod__ask", {{"kind", kind}});
+            EXPECT_FALSE(outcome.is_error || outcome.threw) << kind << ": " << outcome.text;
+            EXPECT_EQ(outcome.text.rfind("answered: ", 0), 0U) << kind << ": " << outcome.text;
+            EXPECT_NE(outcome.text.find(answer), std::string::npos) << kind << ": " << outcome.text;
         }
-        EXPECT_EQ(asked.load(), 0) << "a question reached the downstream client";
+        EXPECT_EQ(asked.load(), 3);
+        // A server of an earlier revision asks with requests of its own, which the gateway does
+        // not pass on.
+        for (const char* kind : {"elicit", "sample", "roots"}) {
+            const auto outcome = call_tool(*client, "leg__ask", {{"kind", kind}});
+            EXPECT_TRUE(outcome.is_error || outcome.threw) << kind << ": " << outcome.text;
+        }
+        EXPECT_EQ(asked.load(), 3) << "a legacy server's question reached the client";
+    }
+}
+
+TEST(InputRequired, AClientThatDeclaresNoAnswersIsNotAsked) {
+    FixtureOptions modern_only;
+    modern_only.legacy = false;
+    HttpFixture modern(modern_only);
+    GatewayRunner runner(test_config({{"mod", http_upstream(modern.url(), "modern")}}));
+    for (const bool downstream_modern : {true, false}) {
+        auto client = connect_client(runner.url(), downstream_modern);
+        for (const char* kind : {"elicit", "sample", "roots"}) {
+            const auto outcome = call_tool(*client, "mod__ask", {{"kind", kind}});
+            EXPECT_TRUE(outcome.is_error || outcome.threw)
+                << kind << " downstream modern=" << downstream_modern << ": " << outcome.text;
+        }
         if (downstream_modern) {
             nlohmann::json params = {{"name", "mod__echo"},
                                      {"arguments", {{"text", "x"}}},
@@ -347,6 +405,27 @@ TEST(InputRequired, UpstreamQuestionIsRefusedAndNeverForwarded) {
                 EXPECT_EQ(error.code(), -32602) << error.message();
             }
         }
+    }
+}
+
+TEST(InputRequired, TimeWaitingForTheClientIsNotCountedAgainstTheCallTimeout) {
+    FixtureOptions modern_only;
+    modern_only.legacy = false;
+    HttpFixture modern(modern_only);
+    auto config = test_config({{"mod", http_upstream(modern.url(), "modern")}});
+    config["limits"]["call_timeout_ms"] = 500;
+    GatewayRunner runner(config);
+    for (const bool downstream_modern : {true, false}) {
+        SCOPED_TRACE(downstream_modern ? "a 2026-07-28 client" : "a legacy client");
+        std::atomic<int> asked{0};
+        auto client =
+            answering_client(runner.url(), downstream_modern, asked, std::chrono::milliseconds(1200));
+        const auto outcome = call_tool(*client, "mod__ask", {{"kind", "elicit"}});
+        EXPECT_EQ(outcome.text.rfind("answered: ", 0), 0U) << outcome.text;
+        EXPECT_EQ(asked.load(), 1);
+        // A server that does not answer still runs into the call timeout.
+        EXPECT_EQ(call_tool(*client, "mod__slow", {{"ms", 3000}}).text,
+                  "upstream timed out: no answer within 500 ms");
     }
 }
 
@@ -558,6 +637,45 @@ TEST(Cancellation, ClientCancelReachesTheUpstreamInEveryEraPair) {
     // A call that is not cancelled still completes.
     auto client = connect_client(runner.url(), true);
     EXPECT_EQ(call_tool(*client, "mod__slow", {{"ms", 50}}).text, "done");
+}
+
+TEST(Progress, ReachesTheClientThatAskedInEveryEraPair) {
+    HttpFixture upstream;
+    GatewayRunner runner(test_config({{"mod", http_upstream(upstream.url(), "modern")},
+                                      {"leg", http_upstream(upstream.url(), "legacy")}}));
+    for (const bool downstream_modern : {true, false}) {
+        auto client = connect_client(runner.url(), downstream_modern);
+        for (const std::string id : {"mod", "leg"}) {
+            SCOPED_TRACE(id +
+                         (downstream_modern ? " from a 2026-07-28 client" : " from a legacy client"));
+            std::mutex mutex;
+            std::vector<mcp::ProgressNotificationParams> reports;
+            mcp::RequestOptions options;
+            options.on_progress = [&mutex, &reports](const mcp::ProgressNotificationParams& progress) {
+                std::scoped_lock lock(mutex);
+                reports.push_back(progress);
+            };
+            const auto tokens = upstream.state().progress_tokens.load();
+            const auto result = client->sync().call_tool(id + "__progress", {{"steps", 3}}, options);
+            EXPECT_FALSE(result.isError.value_or(false));
+            EXPECT_EQ(upstream.state().progress_tokens.load(), tokens + 1);
+            {
+                std::scoped_lock lock(mutex);
+                ASSERT_FALSE(reports.empty());
+                for (std::size_t i = 1; i < reports.size(); ++i) {
+                    EXPECT_LT(reports[i - 1].progress, reports[i].progress);
+                }
+                // The last report reaches the client before the answer.
+                EXPECT_EQ(reports.back().progress, 3.0);
+                EXPECT_EQ(reports.back().total, 3.0);
+                EXPECT_EQ(reports.back().message, "step 3");
+            }
+
+            // For a client that asks for no progress, the gateway asks the upstream for none.
+            EXPECT_EQ(call_tool(*client, id + "__progress", {{"steps", 2}}).text, "done");
+            EXPECT_EQ(upstream.state().progress_tokens.load(), tokens + 1);
+        }
+    }
 }
 
 TEST(Completion, ForwardsPromptCompletionsWithTheUpstreamName) {

@@ -19,6 +19,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <variant>
@@ -97,6 +99,26 @@ void add_fixture_features(mcp::Server& server, std::shared_ptr<FixtureState> sta
             }
             co_return text_result("done");
         });
+    server.add_raw_tool(
+        make_tool("progress", {{"steps", {{"type", "integer"}}}}),
+        [state](mcp::Context& context, const nlohmann::json& args) -> mcp::Task<nlohmann::json> {
+            const auto steps = args.value("steps", std::int64_t{3});
+            state->progress_calls.fetch_add(1);
+            if (context.progress_token()) {
+                state->progress_tokens.fetch_add(1);
+            }
+            auto executor = co_await boost::asio::this_coro::executor;
+            boost::asio::steady_timer timer(executor);
+            for (std::int64_t step = 1; step <= steps; ++step) {
+                auto message =
+                    std::make_shared<std::optional<std::string>>("step " + std::to_string(step));
+                co_await context.report_progress(static_cast<double>(step), static_cast<double>(steps),
+                                                 *message);
+                timer.expires_after(std::chrono::milliseconds(10));
+                co_await timer.async_wait(boost::asio::use_awaitable);
+            }
+            co_return text_result("done");
+        });
     const std::string count_file = options.count_file;
     server.add_raw_tool(
         make_tool("count", nlohmann::json::object()),
@@ -122,6 +144,7 @@ void add_fixture_features(mcp::Server& server, std::shared_ptr<FixtureState> sta
         [](mcp::Context& ctx, const nlohmann::json& args) -> mcp::Task<nlohmann::json> {
             const bool elicit = args.value("kind", std::string()) == "elicit";
             const bool sample = args.value("kind", std::string()) == "sample";
+            nlohmann::json answer;
             if (elicit) {
                 nlohmann::json request = {
                     {"mode", "form"},
@@ -131,18 +154,18 @@ void add_fixture_features(mcp::Server& server, std::shared_ptr<FixtureState> sta
                 // Held on the heap: a struct holding a std::string stays out of the coroutine frame.
                 auto params =
                     std::make_shared<mcp::ElicitRequestParams>(request.get<mcp::ElicitRequestParams>());
-                co_await ctx.elicit(*params);
+                answer = co_await ctx.elicit(*params);
             } else if (sample) {
                 nlohmann::json request = {
                     {"messages", {{{"role", "user"}, {"content", {{"type", "text"}, {"text", "hi"}}}}}},
                     {"maxTokens", 10}};
                 auto params = std::make_shared<mcp::CreateMessageRequestParams>(
                     request.get<mcp::CreateMessageRequestParams>());
-                co_await ctx.sample_llm(*params);
+                answer = co_await ctx.sample_llm(*params);
             } else {
-                co_await ctx.request_roots();
+                answer = co_await ctx.request_roots();
             }
-            co_return text_result("answered");
+            co_return text_result("answered: " + answer.dump());
         });
     server.add_raw_tool(make_tool("log", nlohmann::json::object()),
                         [](mcp::Context& ctx, const nlohmann::json&) -> mcp::Task<nlohmann::json> {

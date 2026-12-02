@@ -4,7 +4,9 @@
 #include "auth.hpp"
 #include "catalog.hpp"
 #include "client_oauth.hpp"
+#include "input_bridge.hpp"
 #include "log.hpp"
+#include "progress_relay.hpp"
 #include "sanitize.hpp"
 #include "tls.hpp"
 #include "upstream.hpp"
@@ -15,6 +17,7 @@
 #include <mcp/client/error.hpp>
 #include <mcp/core/constants.hpp>
 #include <mcp/server/http_run_options.hpp>
+#include <mcp/server/mrtr_options.hpp>
 #include <mcp/server/request_error.hpp>
 #include <mcp/transport/http_session_manager.hpp>
 #include <mcp/transport/stdio.hpp>
@@ -178,6 +181,11 @@ Gateway::Gateway(Config config, std::shared_ptr<Logger> logger, EnvLookup env)
     validation.validate_structured_content = false;
     server_.set_tool_validation(validation);
     server_.set_page_size(config_.page_size);
+    // A client gets the same time to answer an upstream's question in every revision.
+    server_.set_reverse_request_timeout(g_QUESTION_WAIT);
+    mcp::MrtrOptions waiting;
+    waiting.ttl = g_QUESTION_WAIT;
+    server_.set_mrtr_options(waiting);
     // Lists and reads are the gateway's view for one client; no cache may share or keep them.
     mcp::CacheHint hint;
     hint.ttlMs = 0;
@@ -659,7 +667,7 @@ void Gateway::register_catalog(const std::shared_ptr<Upstream>& upstream, Catalo
 }
 
 mcp::Task<Gateway::Forwarded> Gateway::forward(std::shared_ptr<const Route> route, Method method,
-                                               nlohmann::json params, const mcp::Context* context) {
+                                               nlohmann::json params, mcp::Context* context) {
     const auto call_id = next_call_id_.fetch_add(1, std::memory_order_relaxed);
     const auto started = std::chrono::steady_clock::now();
     auto& upstream = *route->upstream;
@@ -693,21 +701,55 @@ mcp::Task<Gateway::Forwarded> Gateway::forward(std::shared_ptr<const Route> rout
                 options.cancellation.emplace();
                 watching.emplace(*this, call_id, context, *options.cancellation);
             }
+            auto executor = co_await boost::asio::this_coro::executor;
+            // The upstream is asked for progress only when the client asked for it.
+            std::shared_ptr<ProgressRelay> relay;
+            if (context != nullptr && context->progress_token()) {
+                relay = std::make_shared<ProgressRelay>(*context, executor, *metrics_);
+                options.on_progress = [relay](const mcp::ProgressNotificationParams& progress) {
+                    relay->push(progress);
+                };
+            }
+            // The upstream may ask what the client declared it can answer.
+            std::shared_ptr<InputBridge> bridge;
+            if (context != nullptr && upstream.asks_in_results()) {
+                if (auto capabilities = InputBridge::relayable(context->client_capabilities())) {
+                    bridge = std::make_shared<InputBridge>(executor, timeout);
+                    options.input_answerer = bridge->answerer(std::move(*capabilities));
+                    // The bridge keeps the call timeout for the time not spent waiting for the
+                    // client; this bounds the whole call.
+                    options.timeout = timeout + g_QUESTION_WAIT * options.max_input_rounds;
+                }
+            }
             try {
-                forwarded.result = co_await upstream.request(method_label(method), params, options);
+                if (bridge) {
+                    auto request = upstream.request(method_label(method), params, options);
+                    forwarded.result = co_await InputBridge::run(bridge, std::move(request), *context,
+                                                                 *options.cancellation);
+                } else {
+                    forwarded.result = co_await upstream.request(method_label(method), params, options);
+                }
             } catch (const mcp::McpError& error) {
-                forwarded.outcome = options.cancellation && options.cancellation->is_cancelled()
-                                        ? Outcome::eCancelled
-                                        : classify(error);
+                if (bridge && bridge->timed_out()) {
+                    forwarded.outcome = Outcome::eTimeout;
+                } else if (options.cancellation && options.cancellation->is_cancelled()) {
+                    forwarded.outcome = Outcome::eCancelled;
+                } else {
+                    forwarded.outcome = classify(error);
+                }
                 forwarded.detail = error.message();
                 if (forwarded.outcome == Outcome::eUpstreamError) {
                     forwarded.code = error.code();
                 }
             } catch (const std::exception& error) {
-                forwarded.outcome = Outcome::eUpstreamError;
+                forwarded.outcome =
+                    bridge && bridge->timed_out() ? Outcome::eTimeout : Outcome::eUpstreamError;
                 forwarded.detail = error.what();
             }
             upstream_time = std::chrono::steady_clock::now() - sent_at;
+            if (relay) {
+                co_await relay->close();
+            }
             upstream.record_call(forwarded.outcome != Outcome::eUnavailable &&
                                  forwarded.outcome != Outcome::eTimeout);
             if (forwarded.outcome == Outcome::eOk && !forwarded.result.is_object()) {
@@ -799,7 +841,7 @@ mcp::Task<Gateway::Forwarded> Gateway::forward(std::shared_ptr<const Route> rout
 }
 
 mcp::Task<nlohmann::json> Gateway::forward_tool(std::shared_ptr<const Route> route,
-                                                const mcp::Context& context,
+                                                mcp::Context& context,
                                                 const nlohmann::json& arguments) {
     nlohmann::json params = nlohmann::json::object();
     params["name"] = route->original;
@@ -813,7 +855,7 @@ mcp::Task<nlohmann::json> Gateway::forward_tool(std::shared_ptr<const Route> rou
 }
 
 mcp::Task<nlohmann::json> Gateway::forward_prompt(std::shared_ptr<const Route> route,
-                                                  const mcp::Context& context, nlohmann::json params) {
+                                                  mcp::Context& context, nlohmann::json params) {
     nlohmann::json upstream_params = nlohmann::json::object();
     upstream_params["name"] = route->original;
     const auto arguments = params.find("arguments");
@@ -830,8 +872,7 @@ mcp::Task<nlohmann::json> Gateway::forward_prompt(std::shared_ptr<const Route> r
 }
 
 mcp::Task<nlohmann::json> Gateway::forward_resource(std::shared_ptr<const Route> route,
-                                                    const mcp::Context& context,
-                                                    nlohmann::json params) {
+                                                    mcp::Context& context, nlohmann::json params) {
     (void)params;
     nlohmann::json upstream_params = nlohmann::json::object();
     upstream_params["uri"] = route->original;
@@ -865,8 +906,7 @@ std::shared_ptr<const Gateway::Route> Gateway::template_read_route(const Route& 
 }
 
 mcp::Task<nlohmann::json> Gateway::forward_template_read(std::shared_ptr<const Route> route,
-                                                         const mcp::Context& context,
-                                                         nlohmann::json params) {
+                                                         mcp::Context& context, nlohmann::json params) {
     auto read = template_read_route(*route, params);
     if (!read) {
         resource_not_found(context, params.value("uri", ""),

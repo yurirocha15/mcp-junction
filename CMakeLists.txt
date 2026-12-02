@@ -143,14 +143,22 @@ add_library(
   src/client_oauth.cpp
   src/config.cpp
   src/gateway.cpp
+  src/input_bridge.cpp
   src/log.cpp
   src/metrics.cpp
   src/naming.cpp
+  src/progress_relay.cpp
   src/reload.cpp
   src/sanitize.cpp
   src/tls.cpp
   src/upstream.cpp
   src/uri_codec.cpp)
+# The gateway passes on the sampling and roots questions of servers to the
+# clients that declare them, which the SDK marks deprecated since revision
+# 2026-07-28.
+set_source_files_properties(
+  src/input_bridge.cpp PROPERTIES COMPILE_DEFINITIONS
+                                  MCP_DISABLE_DEPRECATION_ATTRIBUTES)
 target_include_directories(
   mcp-junction-core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src"
                            "${CMAKE_CURRENT_BINARY_DIR}/generated")

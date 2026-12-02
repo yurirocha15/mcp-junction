@@ -11,7 +11,11 @@ on one Streamable HTTP endpoint. It is built on the
   `completion/complete` for their arguments) and resources (`resources/list`, `resources/read`)
   from every configured server. Clients may speak protocol revision 2026-07-28 or any earlier
   revision back to 2024-11-05.
-- Passes a client's cancellation of a call on to the server answering it.
+- Passes a client's cancellation of a call on to the server answering it, and the server's
+  progress reports back to a client that asked for them.
+- Asks the client the questions a server of revision 2026-07-28 asks during a call
+  (elicitation, sampling, roots), when the client declared it can answer them, and gives the
+  server the answers.
 - Reaches each server over standard input and output (the gateway launches it) or over
   Streamable HTTP, plain or with TLS, sending a bearer token or an OAuth token it obtains with
   the client credentials grant. For each server it uses revision 2026-07-28, the earlier
@@ -41,9 +45,9 @@ willing to show to your clients' models.
 
 ## Not supported yet
 
-Progress notifications and live catalogs. A server's own requests to the
-client (elicitation, sampling, roots) get an error and are never passed on. Resource
-subscriptions and the servers' log notifications are not passed on either.
+Live catalogs. The questions a server of revision 2025-11-25 or earlier sends as requests of its
+own (elicitation, sampling, roots) get an error and are never passed on. Resource subscriptions
+and the servers' log notifications are not passed on either.
 
 The gateway listens on a loopback address unless the configuration sets another one with both
 TLS and client authentication, or with `insecure_bind`.

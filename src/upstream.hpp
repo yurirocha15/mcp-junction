@@ -77,6 +77,9 @@ class Upstream : public std::enable_shared_from_this<Upstream> {
 
     /// Whether the upstream declared the completions capability when it last connected.
     [[nodiscard]] bool completes() const { return completes_.load(std::memory_order_relaxed); }
+    /// Whether a session with the upstream may be of revision 2026-07-28, whose questions come
+    /// back in the answers to the client's requests.
+    [[nodiscard]] bool asks_in_results() const { return config_.protocol != UpstreamProtocol::eLegacy; }
 
     /// Whether calls go to the upstream: a session is up and the circuit is closed.
     [[nodiscard]] bool available() const;

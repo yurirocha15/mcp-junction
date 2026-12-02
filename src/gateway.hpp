@@ -138,23 +138,23 @@ class Gateway {
     [[nodiscard]] std::shared_ptr<const TokenTable> tokens() const;
 
     /// Sends @p method to the route's upstream. A call made for a client request passes that
-    /// request's @p context, so the client cancelling it cancels the upstream call.
+    /// request's @p context, so the client cancelling it cancels the upstream call, and the
+    /// upstream's progress reaches a client that asked for progress.
     mcp::Task<Forwarded> forward(std::shared_ptr<const Route> route, Method method,
-                                 nlohmann::json params, const mcp::Context* context);
-    mcp::Task<nlohmann::json> forward_tool(std::shared_ptr<const Route> route,
-                                           const mcp::Context& context,
+                                 nlohmann::json params, mcp::Context* context);
+    mcp::Task<nlohmann::json> forward_tool(std::shared_ptr<const Route> route, mcp::Context& context,
                                            const nlohmann::json& arguments);
-    mcp::Task<nlohmann::json> forward_prompt(std::shared_ptr<const Route> route,
-                                             const mcp::Context& context, nlohmann::json params);
+    mcp::Task<nlohmann::json> forward_prompt(std::shared_ptr<const Route> route, mcp::Context& context,
+                                             nlohmann::json params);
     mcp::Task<nlohmann::json> forward_resource(std::shared_ptr<const Route> route,
-                                               const mcp::Context& context, nlohmann::json params);
+                                               mcp::Context& context, nlohmann::json params);
     /// The route of a read of the URI in @p params, which a client expanded from the template of
     /// @p route; null when the URI does not name a resource of the template's upstream.
     static std::shared_ptr<const Route> template_read_route(const Route& route,
                                                             const nlohmann::json& params);
     /// Reads the resource whose URI a client expanded from the template of @p route.
     mcp::Task<nlohmann::json> forward_template_read(std::shared_ptr<const Route> route,
-                                                    const mcp::Context& context, nlohmann::json params);
+                                                    mcp::Context& context, nlohmann::json params);
     mcp::Task<mcp::CompleteResult> complete(const mcp::CompleteParams& params);
 
     /// Starts watching @p context while its call is upstream; see sweep_cancelled().

@@ -56,11 +56,27 @@ A client of revision 2025-11-25 or earlier whose stream breaks can resume it fro
 events of its session, as long as they hold 1 MiB or less (the newest event is kept whatever its
 size). Resuming from an older event gets HTTP status 410.
 
-## Cancellation and completion
+## Cancellation, progress, questions and completion
 
 A client cancels a call with `notifications/cancelled`, or, in revision 2026-07-28, by closing
 the call's response stream. The gateway checks the calls in progress every 25 milliseconds,
 cancels a cancelled one at its server, and counts it with the outcome `cancelled`.
+
+A request that carries a `progressToken` gets the progress its server reports, as
+`notifications/progress` with the client's token, before its answer. The gateway asks the server
+for progress only for such requests. When the server reports faster than the client takes the
+reports, the gateway passes on the newest one and drops those it replaced.
+
+A server of revision 2026-07-28 may answer a `tools/call`, `prompts/get` or `resources/read`
+with questions for the client: elicitation, sampling or roots requests. The gateway declares to
+the server the ones the client declared it can answer (roots without its notice of changed
+roots), asks the client each question and gives the server the answer. A client of revision
+2026-07-28 gets the question in an `input_required` result and sends its request again with the
+answer; a client of an earlier revision gets it as a request. A question waits up to 5 minutes for
+its answer. That time does not count against `call_timeout_ms`, and the call keeps its place among
+the calls in flight meanwhile. A client that declared none of them is not asked, and the server's
+question fails the call. Servers of earlier revisions send their questions as requests of their
+own, which the gateway answers with an error.
 
 `completion/complete` for a listed prompt or resource template goes to the server that serves
 it, under the server's own prompt name or URI template. A server that does not declare
@@ -89,7 +105,7 @@ The endpoint answers `GET` and `HEAD` only.
 | `junction_catalog_stale` | `upstream` | 1 after the server reported a changed list; the gateway serves the list it read at start until it restarts. |
 | `junction_upstream_restarts_total` | `upstream` | Sessions with the server started again after it was first ready. |
 | `junction_stdio_children` | | Server processes the gateway launched that are running. |
-| `junction_dropped_notifications_total` | `kind` | Server notifications the gateway does not pass on: `log`, `resource_updated`, `progress`. |
+| `junction_dropped_notifications_total` | `kind` | Server notifications the gateway does not pass on: `log`, `resource_updated`, and `progress` reports that a newer one replaced, that arrived after the call's answer, or that the client's stream did not take. |
 | `junction_rejected_calls_total` | `reason` | Calls the gateway refused or failed itself: `busy`, `too_large`, `shutting_down`. |
 | `junction_auth_failures_total` | | Client requests refused because their bearer token is not accepted. |
 | `junction_config_reloads_total` | `result` | Configuration files read on SIGHUP, by whether the gateway `applied` or `refused` them. |
