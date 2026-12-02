@@ -71,6 +71,7 @@ mcp::ServerCapabilities server_capabilities() {
     capabilities.tools = mcp::ServerCapabilities::ToolsCapability{};
     capabilities.prompts = mcp::ServerCapabilities::PromptsCapability{};
     capabilities.resources = mcp::ServerCapabilities::ResourcesCapability{};
+    capabilities.resources->subscribe = true;
     capabilities.completions = nlohmann::json::object();
     return capabilities;
 }
@@ -200,6 +201,10 @@ Gateway::Gateway(Config config, std::shared_ptr<Logger> logger, EnvLookup env)
         [this](const mcp::CompleteParams& params) -> mcp::Task<mcp::CompleteResult> {
             return complete(params);
         });
+    // resources/unsubscribe is not counted: the SDK reports it without the session, also from a
+    // session that never subscribed, so one client could end another's updates.
+    server_.on_subscribe([this](const std::string& uri) { subscribe_resource(uri); });
+    server_.on_listen([this](const mcp::ListenEvent& event) { listen_changed(event); });
 }
 
 Gateway::~Gateway() = default;
@@ -518,8 +523,11 @@ mcp::Task<void> Gateway::start(mcp::Executor executor) {
         std::scoped_lock reload_lock(reload_mutex_);
         std::scoped_lock lock(state_mutex_);
         for (const auto& upstream_config : running_.upstreams) {
-            upstreams_.push_back(std::make_shared<Upstream>(upstream_config, config_, executor,
-                                                            *logger_, *metrics_, env_));
+            auto upstream = std::make_shared<Upstream>(upstream_config, config_, executor, *logger_,
+                                                       *metrics_, env_);
+            upstream->on_resource_updated(
+                [this, id = upstream_config.id](const std::string& uri) { resource_updated(id, uri); });
+            upstreams_.push_back(std::move(upstream));
         }
         registered_.assign(upstreams_.size(), false);
         start_timer_ = timer;
@@ -958,6 +966,108 @@ mcp::Task<mcp::CompleteResult> Gateway::complete(const mcp::CompleteParams& para
                                  ": the upstream's completion result is malformed");
     }
     co_return result;
+}
+
+Gateway::SubscriptionTarget Gateway::subscription_target(const std::string& uri, int not_found) const {
+    SubscriptionTarget target;
+    if (auto decoded = decode_resource_uri(uri)) {
+        std::scoped_lock lock(state_mutex_);
+        for (std::size_t i = 0; i < upstreams_.size(); ++i) {
+            if (registered_[i] && upstreams_[i]->id() == decoded->upstream) {
+                target.upstream = upstreams_[i];
+                target.original = std::move(decoded->original);
+                break;
+            }
+        }
+    }
+    if (!target.upstream) {
+        throw mcp::RequestError(not_found, "no server of the gateway serves this resource",
+                                nlohmann::json{{"uri", uri}});
+    }
+    if (!target.upstream->subscribes()) {
+        throw mcp::RequestError(mcp::constants::jsonrpc::g_INVALID_PARAMS,
+                                "the server of this resource does not send its updates",
+                                nlohmann::json{{"uri", uri}});
+    }
+    return target;
+}
+
+void Gateway::subscribe_resource(const std::string& uri) {
+    // Only revisions before 2026-07-28 have resources/subscribe, and they name a missing resource
+    // with a code of their own.
+    auto target = subscription_target(uri, mcp::constants::jsonrpc::g_RESOURCE_NOT_FOUND);
+    std::scoped_lock lock(subscriptions_mutex_);
+    if (pinned_.contains(uri)) {
+        return;
+    }
+    if (!target.upstream->subscribe(target.original)) {
+        throw mcp::RequestError(mcp::constants::jsonrpc::g_INVALID_PARAMS,
+                                "too many resources of this server are subscribed",
+                                nlohmann::json{{"uri", uri}});
+    }
+    pinned_.insert(uri);
+}
+
+void Gateway::listen_changed(const mcp::ListenEvent& event) {
+    if (event.kind == mcp::ListenEventKind::eClosed) {
+        std::vector<SubscriptionTarget> targets;
+        {
+            std::scoped_lock lock(subscriptions_mutex_);
+            auto node = listened_.extract(event.stream);
+            if (node.empty()) {
+                return;
+            }
+            targets = std::move(node.mapped());
+        }
+        for (const auto& target : targets) {
+            target.upstream->unsubscribe(target.original);
+        }
+        return;
+    }
+    if (event.resource_uris.empty()) {
+        return;
+    }
+    std::vector<SubscriptionTarget> targets;
+    targets.reserve(event.resource_uris.size());
+    for (const auto& uri : event.resource_uris) {
+        // Revision 2026-07-28 names a missing resource with invalid params.
+        targets.push_back(subscription_target(uri, mcp::constants::jsonrpc::g_INVALID_PARAMS));
+    }
+    for (std::size_t i = 0; i < targets.size(); ++i) {
+        if (!targets[i].upstream->subscribe(targets[i].original)) {
+            for (std::size_t done = 0; done < i; ++done) {
+                targets[done].upstream->unsubscribe(targets[done].original);
+            }
+            throw mcp::RequestError(mcp::constants::jsonrpc::g_INVALID_PARAMS,
+                                    "too many resources of this server are subscribed",
+                                    nlohmann::json{{"uri", event.resource_uris[i]}});
+        }
+    }
+    std::scoped_lock lock(subscriptions_mutex_);
+    listened_[event.stream] = std::move(targets);
+}
+
+void Gateway::resource_updated(const std::string& upstream, const std::string& uri) {
+    std::optional<mcp::Executor> executor;
+    {
+        std::scoped_lock lock(watch_mutex_);
+        executor = executor_;
+    }
+    if (!executor || stopped_) {
+        return;
+    }
+    boost::asio::co_spawn(
+        executor->get(),
+        send_update(std::make_shared<const std::string>(encode_resource_uri(upstream, uri))),
+        boost::asio::detached);
+}
+
+mcp::Task<void> Gateway::send_update(std::shared_ptr<const std::string> uri) {
+    try {
+        co_await server_.notify_resource_updated(*uri);
+    } catch (const std::exception& error) {
+        logger_->debug("resource_update_failed", {{"uri", *uri}, {"error", error.what()}});
+    }
 }
 
 void Gateway::watch(std::uint64_t call_id, const mcp::Context* context,

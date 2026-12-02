@@ -21,8 +21,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <optional>
 #include <random>
+#include <utility>
 
 namespace junction {
 
@@ -300,9 +302,11 @@ std::shared_ptr<mcp::Client> Upstream::make_client(const std::shared_ptr<Session
             self->metrics_.drop(DroppedKind::eLog);
         }
     });
-    client->on_notification("notifications/resources/updated", [weak](const nlohmann::json&) {
+    // Updates come here in both revisions: a 2026-07-28 stream's notifications reach these
+    // callbacks too.
+    client->on_notification("notifications/resources/updated", [weak](const nlohmann::json& params) {
         if (auto self = weak.lock()) {
-            self->metrics_.drop(DroppedKind::eResourceUpdated);
+            self->resource_updated(params);
         }
     });
     for (const char* method : {"notifications/tools/list_changed", "notifications/prompts/list_changed",
@@ -347,6 +351,18 @@ void Upstream::on_process_exit(const std::shared_ptr<Session>& session, std::uin
         metrics_.child_started();
         upstream_metrics_->restarts.fetch_add(1);
         logger_.warn("upstream_restarted", {{"upstream", config_.id}, {"restart", exits}});
+        if (session->index == 0) {
+            {
+                std::scoped_lock lock(subscriptions_mutex_);
+                // The SDK sends a 2026-07-28 stream to the new process again; the
+                // resources/subscribe requests of an earlier revision are gone with the old one.
+                if (!modern_) {
+                    applied_.clear();
+                }
+                announce_ = !subscribed_.empty();
+            }
+            request_sync();
+        }
         return;
     }
     session->up = false;
@@ -377,6 +393,9 @@ mcp::Task<Catalog> Upstream::open_session(std::shared_ptr<Session> session, bool
             has_resources = connected.capabilities.resources.has_value();
             if (session->index == 0) {
                 completes_ = connected.capabilities.completions.has_value();
+                subscribes_ = connected.capabilities.resources.has_value() &&
+                              connected.capabilities.resources->subscribe.value_or(false);
+                modern_ = connected.era == mcp::ProtocolEra::eModern;
             }
         }
         CatalogLimits limits;
@@ -463,6 +482,7 @@ mcp::Task<Catalog> Upstream::start() {
     upstream_metrics_->catalog_excluded.fetch_add(first.excluded);
     upstream_metrics_->catalog_trimmed.fetch_add(first.trimmed);
     update_up();
+    request_sync();
     co_return first;
 }
 
@@ -634,6 +654,13 @@ mcp::Task<void> Upstream::rebuild(std::shared_ptr<Session> session) {
             }
             logger_.info("upstream_rebuilt", {{"upstream", config_.id}, {"session", session->index}});
             update_up();
+            if (session->index == 0) {
+                {
+                    std::scoped_lock lock(subscriptions_mutex_);
+                    announce_ = !subscribed_.empty();
+                }
+                request_sync();
+            }
             co_return;
         }
     }
@@ -643,6 +670,12 @@ void Upstream::close() {
     closing_ = true;
     if (circuit_timer_) {
         circuit_timer_->cancel();
+    }
+    {
+        std::scoped_lock lock(subscriptions_mutex_);
+        if (retry_timer_) {
+            retry_timer_->cancel();
+        }
     }
     for (const auto& session : sessions_) {
         session->up = false;
@@ -663,6 +696,273 @@ void Upstream::release() {
         session->timer.reset();
     }
     circuit_timer_.reset();
+    std::scoped_lock lock(subscriptions_mutex_);
+    // A stream's state shares the client's, so it goes with the clients.
+    stream_.reset();
+    retry_timer_.reset();
+}
+
+bool Upstream::subscribe(const std::string& uri) {
+    {
+        std::scoped_lock lock(subscriptions_mutex_);
+        if (const auto found = subscribed_.find(uri); found != subscribed_.end()) {
+            ++found->second;
+            return true;
+        }
+        if (subscribed_.size() >= g_MAX_SUBSCRIBED_URIS) {
+            return false;
+        }
+        subscribed_.emplace(uri, 1);
+    }
+    request_sync();
+    return true;
+}
+
+void Upstream::unsubscribe(const std::string& uri) {
+    {
+        std::scoped_lock lock(subscriptions_mutex_);
+        const auto found = subscribed_.find(uri);
+        if (found == subscribed_.end() || --found->second > 0) {
+            return;
+        }
+        subscribed_.erase(found);
+    }
+    request_sync();
+}
+
+void Upstream::resource_updated(const nlohmann::json& params) {
+    const auto uri = params.find("uri");
+    bool subscribed = false;
+    if (uri != params.end() && uri->is_string()) {
+        std::scoped_lock lock(subscriptions_mutex_);
+        subscribed = subscribed_.contains(uri->get_ref<const std::string&>());
+    }
+    if (!subscribed || !on_updated_) {
+        metrics_.drop(DroppedKind::eResourceUpdated);
+        return;
+    }
+    on_updated_(uri->get<std::string>());
+}
+
+void Upstream::request_sync() {
+    {
+        std::scoped_lock lock(subscriptions_mutex_);
+        if (syncing_ || closing_) {
+            return;
+        }
+        syncing_ = true;
+    }
+    boost::asio::co_spawn(executor_.get(), sync_subscriptions(shared_from_this()),
+                          boost::asio::detached);
+}
+
+namespace {
+
+/// One round of Upstream::sync_subscriptions(), on the heap: it holds strings across awaits.
+struct SyncRound {
+    std::shared_ptr<mcp::Client> client;
+    /// Every subscribed URI, sorted.
+    std::vector<std::string> wanted;
+    std::vector<std::string> added;
+    std::vector<std::string> removed;
+    bool modern = false;
+    bool announce = false;
+    mcp::RequestOptions options;
+    mcp::SubscriptionFilter filter;
+    std::optional<mcp::Subscription> opened;
+    std::optional<mcp::Subscription> replaced;
+};
+
+const char* end_name(std::optional<mcp::SubscriptionEnd> end) {
+    if (!end) {
+        return "open";
+    }
+    switch (*end) {
+        case mcp::SubscriptionEnd::eServerClosed:
+            return "server_closed";
+        case mcp::SubscriptionEnd::eCancelled:
+            return "cancelled";
+        case mcp::SubscriptionEnd::eDropped:
+            return "dropped";
+        case mcp::SubscriptionEnd::eFailed:
+            break;
+    }
+    return "failed";
+}
+
+}  // namespace
+
+mcp::Task<void> Upstream::sync_subscriptions(std::shared_ptr<Upstream> self) {
+    for (;;) {
+        auto round = std::make_shared<SyncRound>();
+        {
+            const auto& first = sessions_.front();
+            if (first->up.load()) {
+                round->client = first->current();
+            }
+            std::scoped_lock lock(subscriptions_mutex_);
+            if (!round->client || closing_) {
+                // The first session's rebuild syncs again.
+                syncing_ = false;
+                co_return;
+            }
+            if (applied_client_.lock() != round->client) {
+                // A new client: what the one before was subscribed to ended with it.
+                applied_.clear();
+                stream_.reset();
+                ++stream_serial_;
+                applied_client_ = round->client;
+            }
+            for (const auto& [uri, count] : subscribed_) {
+                round->wanted.push_back(uri);
+            }
+            std::set_difference(round->wanted.begin(), round->wanted.end(), applied_.begin(),
+                                applied_.end(), std::back_inserter(round->added));
+            std::set_difference(applied_.begin(), applied_.end(), round->wanted.begin(),
+                                round->wanted.end(), std::back_inserter(round->removed));
+            round->modern = modern_.load();
+            round->announce = std::exchange(announce_, false);
+            if (round->added.empty() && round->removed.empty() && !round->announce) {
+                syncing_ = false;
+                co_return;
+            }
+        }
+        // A session that cannot take the request now, such as a launched server between two
+        // processes, is asked again after a pause; a server's refusal stands until it restarts.
+        bool retry = false;
+        if (round->modern && (!round->added.empty() || !round->removed.empty())) {
+            // A stream's filter is fixed: the new one opens before the old one closes, so no
+            // update falls between them. Until a new one opens, the old one goes on.
+            if (!round->wanted.empty()) {
+                round->filter.resourceSubscriptions = round->wanted;
+                try {
+                    auto opened = co_await round->client->listen(round->filter, round->options);
+                    round->opened = std::move(opened);
+                } catch (const std::exception& error) {
+                    retry = true;
+                    logger_.warn("upstream_subscription_failed",
+                                 {{"upstream", config_.id}, {"error", error.what()}});
+                }
+            }
+            if (!retry) {
+                std::uint64_t serial = 0;
+                {
+                    std::scoped_lock lock(subscriptions_mutex_);
+                    if (applied_client_.lock() == round->client) {
+                        round->replaced = std::exchange(stream_, round->opened);
+                        serial = ++stream_serial_;
+                        applied_ = std::set<std::string>(round->wanted.begin(), round->wanted.end());
+                        retry_attempt_ = 0;
+                    } else {
+                        round->replaced = std::exchange(round->opened, std::nullopt);
+                    }
+                }
+                if (round->replaced) {
+                    co_await round->replaced->close();
+                }
+                if (round->opened) {
+                    boost::asio::co_spawn(executor_.get(), watch_stream(self, *round->opened, serial),
+                                          boost::asio::detached);
+                }
+            }
+        } else if (!round->modern) {
+            for (const auto& uri : round->added) {
+                bool closed = false;
+                try {
+                    co_await round->client->subscribe_resource(uri, round->options);
+                } catch (const std::exception& error) {
+                    const auto* mcp_error = dynamic_cast<const mcp::McpError*>(&error);
+                    closed = mcp_error != nullptr &&
+                             mcp_error->code() == mcp::constants::jsonrpc::g_CONNECTION_CLOSED;
+                    logger_.warn("upstream_subscription_failed",
+                                 {{"upstream", config_.id}, {"uri", uri}, {"error", error.what()}});
+                }
+                if (closed) {
+                    retry = true;
+                    continue;
+                }
+                std::scoped_lock lock(subscriptions_mutex_);
+                if (applied_client_.lock() == round->client) {
+                    applied_.insert(uri);
+                }
+            }
+            for (const auto& uri : round->removed) {
+                try {
+                    co_await round->client->unsubscribe_resource(uri, round->options);
+                } catch (const std::exception& error) {
+                    logger_.debug("upstream_unsubscribe_failed",
+                                  {{"upstream", config_.id}, {"uri", uri}, {"error", error.what()}});
+                }
+                std::scoped_lock lock(subscriptions_mutex_);
+                if (applied_client_.lock() == round->client) {
+                    applied_.erase(uri);
+                }
+            }
+        }
+        if (round->announce && on_updated_) {
+            for (const auto& uri : round->wanted) {
+                on_updated_(uri);
+            }
+        }
+        if (retry) {
+            {
+                std::scoped_lock lock(subscriptions_mutex_);
+                syncing_ = false;
+            }
+            retry_subscriptions();
+            co_return;
+        }
+        std::scoped_lock lock(subscriptions_mutex_);
+        retry_attempt_ = 0;
+    }
+}
+
+mcp::Task<void> Upstream::watch_stream([[maybe_unused]] std::shared_ptr<Upstream> self,
+                                       mcp::Subscription stream, std::uint64_t serial) {
+    // The updates reach resource_updated() through the client's notification callback; this
+    // only empties the stream's own queue and sees its end.
+    for (;;) {
+        auto event = co_await stream.next();
+        if (!event) {
+            break;
+        }
+    }
+    const auto end = stream.end_reason();
+    if (closing_ || end == mcp::SubscriptionEnd::eCancelled) {
+        co_return;
+    }
+    {
+        std::scoped_lock lock(subscriptions_mutex_);
+        if (serial != stream_serial_) {
+            co_return;
+        }
+        stream_.reset();
+        applied_.clear();
+    }
+    logger_.warn("upstream_subscription_ended", {{"upstream", config_.id}, {"reason", end_name(end)}});
+    retry_subscriptions();
+}
+
+void Upstream::retry_subscriptions() {
+    std::weak_ptr<Upstream> weak = weak_from_this();
+    // The lock also keeps two callers from setting the timer at once.
+    std::scoped_lock lock(subscriptions_mutex_);
+    if (closing_) {
+        return;
+    }
+    if (!retry_timer_) {
+        retry_timer_ = std::make_shared<boost::asio::steady_timer>(executor_.get());
+    }
+    // A wait still pending ends with operation_aborted, and this one takes its place.
+    retry_timer_->expires_after(restart_backoff(retry_attempt_++, global_.restart_backoff_initial,
+                                                global_.restart_backoff_max, next_jitter()));
+    retry_timer_->async_wait([weak](const boost::system::error_code& error) {
+        auto self = weak.lock();
+        if (error || !self) {
+            return;
+        }
+        self->request_sync();
+    });
 }
 
 }  // namespace junction

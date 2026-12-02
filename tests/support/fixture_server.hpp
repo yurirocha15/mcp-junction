@@ -24,6 +24,9 @@ struct FixtureOptions {
     bool prompts_and_resources = true;
     /// Complete the `name` argument of the `greet` prompt; applies with prompts_and_resources.
     bool completions = true;
+    /// Declare resource subscriptions and count them in FixtureState; applies with
+    /// prompts_and_resources.
+    bool subscriptions = true;
     /// A file that gets one line per execution of the `count` tool; empty keeps the count in
     /// memory only.
     std::string count_file;
@@ -54,13 +57,19 @@ struct FixtureState {
     std::atomic<std::uint64_t> progress_calls{0};
     /// `progress` calls whose request carried a progress token.
     std::atomic<std::uint64_t> progress_tokens{0};
+    /// resources/subscribe and resources/unsubscribe requests.
+    std::atomic<std::uint64_t> subscribed{0};
+    std::atomic<std::uint64_t> unsubscribed{0};
+    /// subscriptions/listen streams with resources that opened, and that closed.
+    std::atomic<std::uint64_t> streams_opened{0};
+    std::atomic<std::uint64_t> streams_closed{0};
 };
 
 /// Registers the fixture's tools, prompts and resources on @p server:
 /// - tools `echo` {text}, `blob` {bytes}, `slow` {ms}, `count`, `env`, `crash`, `ask` {kind},
 ///   `log`, `sentinel`, `structured`, `annotated` {region, text} (with an `x-mcp-header`
-///   annotation on `region`), `notify_changed`, `say_env` {name}, `progress` {steps}, and
-///   `t0`... when asked;
+///   annotation on `region`), `notify_changed`, `touch` {uri} (reports the resource as updated),
+///   `say_env` {name}, `progress` {steps}, and `t0`... when asked;
 /// - prompts `greet` {name} and `broken`, and completions for `greet`'s `name` argument;
 /// - resources `fixture://doc/readme`, `fixture://doc/parts`, `fixture://doc/gone` (whose read
 ///   answers that it does not exist) and `fixture://doc/broken`, and the template

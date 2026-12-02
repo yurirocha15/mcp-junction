@@ -6,6 +6,7 @@
 #include "config.hpp"
 
 #include <mcp/client/client.hpp>
+#include <mcp/client/subscription.hpp>
 #include <mcp/core/async.hpp>
 #include <mcp/core/executor.hpp>
 #include <mcp/transport/tls.hpp>
@@ -15,9 +16,13 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -31,6 +36,9 @@ namespace junction {
 class Logger;
 class Metrics;
 struct UpstreamMetrics;
+
+/// The most resource URIs whose updates one upstream is asked for at once.
+inline constexpr std::size_t g_MAX_SUBSCRIBED_URIS = 4096;
 
 /// The wait before the @p attempt-th start again (counted from 0): @p initial doubled per
 /// attempt up to @p max, then moved by up to a fifth either way by @p jitter, a value in [0, 1).
@@ -51,6 +59,8 @@ class Upstream : public std::enable_shared_from_this<Upstream> {
    public:
     /// What the gateway does when an upstream reports a changed list.
     using StaleHandler = std::function<void()>;
+    /// What the gateway does with an update of a subscribed resource; @p uri is the upstream's own.
+    using UpdateHandler = std::function<void(const std::string& uri)>;
 
     Upstream(UpstreamConfig config, const Config& global, const mcp::Executor& executor, Logger& logger,
              Metrics& metrics, EnvLookup env = process_env);
@@ -77,6 +87,19 @@ class Upstream : public std::enable_shared_from_this<Upstream> {
 
     /// Whether the upstream declared the completions capability when it last connected.
     [[nodiscard]] bool completes() const { return completes_.load(std::memory_order_relaxed); }
+    /// Whether the upstream declared resource subscriptions when its first session last connected.
+    [[nodiscard]] bool subscribes() const { return subscribes_.load(std::memory_order_relaxed); }
+
+    /// Sets where the updates of subscribed resources go; call it before start().
+    void on_resource_updated(UpdateHandler handler) { on_updated_ = std::move(handler); }
+
+    /// Counts one more client subscription to the upstream's resource @p uri; for the first, the
+    /// upstream is asked for the resource's updates. Returns false, and counts nothing, when
+    /// @p uri is not subscribed yet and g_MAX_SUBSCRIBED_URIS are.
+    bool subscribe(const std::string& uri);
+    /// Counts one client subscription to @p uri less; with none left, the upstream is asked to
+    /// stop the resource's updates.
+    void unsubscribe(const std::string& uri);
     /// Whether a session with the upstream may be of revision 2026-07-28, whose questions come
     /// back in the answers to the client's requests.
     [[nodiscard]] bool asks_in_results() const { return config_.protocol != UpstreamProtocol::eLegacy; }
@@ -113,6 +136,23 @@ class Upstream : public std::enable_shared_from_this<Upstream> {
     mcp::Task<void> watch_circuit();
     void update_up();
 
+    /// Starts sync_subscriptions(), unless it runs: it reads subscribed_ again before it ends.
+    /// The coroutines below take @p self so that the upstream outlives them.
+    void request_sync();
+    /// Brings what the first session's client is subscribed to in line with subscribed_: one
+    /// resources/subscribe per URI in a session of revision 2025-11-25 or earlier, one
+    /// subscriptions/listen stream for every URI in a 2026-07-28 session.
+    mcp::Task<void> sync_subscriptions(std::shared_ptr<Upstream> self);
+    /// Waits for the end of the subscriptions/listen @p stream; one that ends of itself is opened
+    /// again after a pause.
+    mcp::Task<void> watch_stream(std::shared_ptr<Upstream> self, mcp::Subscription stream,
+                                 std::uint64_t serial);
+    /// Syncs again after a growing pause, for a request the session could not take or a stream
+    /// that ended.
+    void retry_subscriptions();
+    /// Passes on an update of @p params when its resource is subscribed; counts it as dropped when not.
+    void resource_updated(const nlohmann::json& params);
+
     UpstreamConfig config_;
     const Config& global_;
     mcp::Executor executor_;
@@ -131,10 +171,31 @@ class Upstream : public std::enable_shared_from_this<Upstream> {
     std::atomic<bool> closing_{false};
     std::atomic<std::int64_t> running_children_{0};
     std::atomic<bool> completes_{false};
+    std::atomic<bool> subscribes_{false};
+    /// The first session is of revision 2026-07-28.
+    std::atomic<bool> modern_{false};
     /// The fingerprint of the catalog read at start, to tell a changed catalog after a rebuild.
     std::vector<std::string> fingerprint_;
     std::mutex fingerprint_mutex_;
     std::shared_ptr<boost::asio::steady_timer> circuit_timer_;
+
+    UpdateHandler on_updated_;
+    /// Guards the members below it.
+    std::mutex subscriptions_mutex_;
+    /// Client subscriptions per upstream resource URI; a URI leaves with its last one.
+    std::map<std::string, std::size_t, std::less<>> subscribed_;
+    /// The URIs the client of applied_client_ is subscribed to.
+    std::set<std::string> applied_;
+    std::weak_ptr<mcp::Client> applied_client_;
+    /// The open subscriptions/listen stream of a 2026-07-28 session, and its number.
+    std::optional<mcp::Subscription> stream_;
+    std::uint64_t stream_serial_ = 0;
+    /// After the next sync, every subscribed resource is reported as updated: the server
+    /// restarted, so updates may have been missed.
+    bool announce_ = false;
+    bool syncing_ = false;
+    std::size_t retry_attempt_ = 0;
+    std::shared_ptr<boost::asio::steady_timer> retry_timer_;
 };
 
 }  // namespace junction

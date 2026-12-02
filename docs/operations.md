@@ -82,6 +82,22 @@ own, which the gateway answers with an error.
 it, under the server's own prompt name or URI template. A server that does not declare
 completions gets no request, and the answer lists no values.
 
+## Resource subscriptions
+
+A client subscribes to a listed resource with `resources/subscribe` (revisions before
+2026-07-28) or names it in a `subscriptions/listen` stream (2026-07-28), and gets
+`notifications/resources/updated` with the listed URI when the resource's server reports a change.
+The gateway subscribes at the server once per resource, whatever the number of clients, with the
+server's own URI and in the server's revision. It refuses a subscription to a resource no server
+serves, or whose server does not declare subscriptions, and to a new resource of a server that
+already has 4096 subscribed resources.
+
+The gateway keeps the server subscribed while a stream that names the resource is open, and,
+once a client of an earlier revision has subscribed to it, until the gateway stops. Updates
+still go only to the clients subscribed at the time. After a server restarts, the gateway
+subscribes again and reports each subscribed resource as updated, as changes may have been
+missed meanwhile. An update of a resource no client subscribed to is counted as dropped.
+
 ## Admin endpoint
 
 | Path | Answer |
@@ -105,7 +121,7 @@ The endpoint answers `GET` and `HEAD` only.
 | `junction_catalog_stale` | `upstream` | 1 after the server reported a changed list; the gateway serves the list it read at start until it restarts. |
 | `junction_upstream_restarts_total` | `upstream` | Sessions with the server started again after it was first ready. |
 | `junction_stdio_children` | | Server processes the gateway launched that are running. |
-| `junction_dropped_notifications_total` | `kind` | Server notifications the gateway does not pass on: `log`, `resource_updated`, and `progress` reports that a newer one replaced, that arrived after the call's answer, or that the client's stream did not take. |
+| `junction_dropped_notifications_total` | `kind` | Server notifications the gateway does not pass on: `log`, `resource_updated` for a resource no client subscribed to, and `progress` reports that a newer one replaced, that arrived after the call's answer, or that the client's stream did not take. |
 | `junction_rejected_calls_total` | `reason` | Calls the gateway refused or failed itself: `busy`, `too_large`, `shutting_down`. |
 | `junction_auth_failures_total` | | Client requests refused because their bearer token is not accepted. |
 | `junction_config_reloads_total` | `result` | Configuration files read on SIGHUP, by whether the gateway `applied` or `refused` them. |

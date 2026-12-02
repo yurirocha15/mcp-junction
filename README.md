@@ -34,6 +34,8 @@ same servers, mcp-junction:
 - Asks the client the questions a server of revision 2026-07-28 asks during a call
   (elicitation, sampling, roots), when the client declared it can answer them, and gives the
   server the answers.
+- Passes on the updates of the resources a client subscribed to, with `resources/subscribe` or a
+  `subscriptions/listen` stream, from servers that send them.
 - Reaches each server over standard input and output (the gateway launches it) or over
   Streamable HTTP, plain or with TLS, sending a bearer token or an OAuth token it obtains with
   the client credentials grant. For each server it uses revision 2026-07-28, the earlier
@@ -64,8 +66,8 @@ willing to show to your clients' models.
 ## Not supported yet
 
 Live catalogs. The questions a server of revision 2025-11-25 or earlier sends as requests of its
-own (elicitation, sampling, roots) get an error and are never passed on. Resource subscriptions
-and the servers' log notifications are not passed on either.
+own (elicitation, sampling, roots) get an error and are never passed on. The servers' log
+notifications are not passed on either.
 
 The gateway listens on a loopback address unless the configuration sets another one with both
 TLS and client authentication, or with `insecure_bind`.

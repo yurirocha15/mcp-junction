@@ -3,6 +3,7 @@
 #include <mcp/client/cancellation_token.hpp>
 #include <mcp/client/error.hpp>
 #include <mcp/client/request_options.hpp>
+#include <mcp/client/subscription.hpp>
 #include <mcp/core/constants.hpp>
 #include <mcp/protocol/completion.hpp>
 #include <mcp/protocol/elicitation.hpp>
@@ -15,10 +16,13 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <functional>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
@@ -28,7 +32,7 @@
 namespace junction::test {
 namespace {
 
-constexpr std::size_t g_FIXTURE_TOOLS = 14;  // echo ... progress, without t0...
+constexpr std::size_t g_FIXTURE_TOOLS = 15;  // echo ... progress, without t0...
 
 TEST(StaticCatalogPaging, WalksThousandEntriesOnce) {
     FixtureOptions options;
@@ -675,6 +679,168 @@ TEST(Progress, ReachesTheClientThatAskedInEveryEraPair) {
             EXPECT_EQ(call_tool(*client, id + "__progress", {{"steps", 2}}).text, "done");
             EXPECT_EQ(upstream.state().progress_tokens.load(), tokens + 1);
         }
+    }
+}
+
+/// The URIs of the notifications/resources/updated a client received.
+struct UpdateLog {
+    std::mutex mutex;
+    std::vector<std::string> uris;
+
+    std::size_t count(const std::string& uri) {
+        std::scoped_lock lock(mutex);
+        return static_cast<std::size_t>(std::count(uris.begin(), uris.end(), uri));
+    }
+};
+
+std::shared_ptr<UpdateLog> record_updates(mcp::Client& client) {
+    auto log = std::make_shared<UpdateLog>();
+    client.on_notification("notifications/resources/updated", [log](const nlohmann::json& params) {
+        std::scoped_lock lock(log->mutex);
+        log->uris.push_back(params.value("uri", std::string()));
+    });
+    return log;
+}
+
+/// Has upstream @p id report its resource @p original as updated until @p log holds one more
+/// update of @p listed: the gateway subscribes at the upstream after it answers the client.
+bool touch_until_updated(mcp::Client& toucher, const std::string& id, const std::string& original,
+                         UpdateLog& log, const std::string& listed) {
+    const std::size_t before = log.count(listed);
+    return GatewayRunner::wait_for([&] {
+        (void)call_tool(toucher, id + "__touch", {{"uri", original}});
+        return log.count(listed) > before;
+    });
+}
+
+TEST(Subscriptions, UpdatesReachTheSubscribedClientsInEveryEraPair) {
+    HttpFixture upstream;
+    GatewayRunner runner(test_config({{"mod", http_upstream(upstream.url(), "modern")},
+                                      {"leg", http_upstream(upstream.url(), "legacy")}}));
+    auto toucher = connect_client(runner.url(), true);
+    for (const std::string id : {"mod", "leg"}) {
+        SCOPED_TRACE(id);
+        auto legacy = connect_client(runner.url(), false);
+        auto legacy_updates = record_updates(*legacy);
+        const std::string readme = "mcpj:" + id + ":fixture://doc/readme";
+        legacy->sync().subscribe_resource(readme);
+        EXPECT_TRUE(touch_until_updated(*toucher, id, "fixture://doc/readme", *legacy_updates, readme));
+
+        auto modern = connect_client(runner.url(), true);
+        auto modern_updates = record_updates(*modern);
+        const std::string parts = "mcpj:" + id + ":fixture://doc/parts";
+        mcp::SubscriptionFilter filter;
+        filter.resourceSubscriptions = {parts};
+        auto stream = modern->sync().listen(filter);
+        EXPECT_EQ(stream.acknowledged().resourceSubscriptions, filter.resourceSubscriptions);
+        EXPECT_TRUE(touch_until_updated(*toucher, id, "fixture://doc/parts", *modern_updates, parts));
+        auto event = stream.sync().next();
+        ASSERT_TRUE(event.has_value());
+        EXPECT_EQ(event->method, "notifications/resources/updated");
+        EXPECT_EQ(event->params.value("uri", std::string()), parts);
+
+        // Each client gets the updates of the resources it subscribed to, and no others.
+        EXPECT_TRUE(touch_until_updated(*toucher, id, "fixture://doc/readme", *legacy_updates, readme));
+        EXPECT_EQ(modern_updates->count(readme), 0U);
+        EXPECT_EQ(legacy_updates->count(parts), 0U);
+        stream.sync().close();
+    }
+}
+
+TEST(Subscriptions, TheUpstreamIsSubscribedWhileAStreamWantsTheResource) {
+    HttpFixture upstream;
+    GatewayRunner runner(test_config({{"mod", http_upstream(upstream.url(), "modern")},
+                                      {"leg", http_upstream(upstream.url(), "legacy")}}));
+    auto client = connect_client(runner.url(), true);
+    mcp::SubscriptionFilter filter;
+    filter.resourceSubscriptions = {"mcpj:mod:fixture://doc/readme", "mcpj:leg:fixture://doc/readme"};
+    auto first = client->sync().listen(filter);
+    auto second = client->sync().listen(filter);
+    auto& state = upstream.state();
+    EXPECT_TRUE(GatewayRunner::wait_for(
+        [&] { return state.streams_opened.load() == 1 && state.subscribed.load() == 1; }));
+
+    first.sync().close();
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    EXPECT_EQ(state.streams_closed.load(), 0U);
+    EXPECT_EQ(state.unsubscribed.load(), 0U);
+
+    second.sync().close();
+    EXPECT_TRUE(GatewayRunner::wait_for(
+        [&] { return state.streams_closed.load() == 1 && state.unsubscribed.load() == 1; }));
+    EXPECT_EQ(state.streams_opened.load(), 1U);
+    EXPECT_EQ(state.subscribed.load(), 1U);
+}
+
+TEST(Subscriptions, AClientCannotEndTheUpdatesOfAnother) {
+    HttpFixture upstream;
+    GatewayRunner runner(test_config({{"leg", http_upstream(upstream.url(), "legacy")}}));
+    auto toucher = connect_client(runner.url(), true);
+    auto subscriber = connect_client(runner.url(), false);
+    auto updates = record_updates(*subscriber);
+    const std::string readme = "mcpj:leg:fixture://doc/readme";
+    subscriber->sync().subscribe_resource(readme);
+    EXPECT_TRUE(touch_until_updated(*toucher, "leg", "fixture://doc/readme", *updates, readme));
+
+    auto other = connect_client(runner.url(), false);
+    other->sync().subscribe_resource(readme);
+    other->sync().unsubscribe_resource(readme);
+    other->close();
+    EXPECT_TRUE(touch_until_updated(*toucher, "leg", "fixture://doc/readme", *updates, readme));
+    EXPECT_EQ(upstream.state().subscribed.load(), 1U);
+    EXPECT_EQ(upstream.state().unsubscribed.load(), 0U);
+}
+
+TEST(Subscriptions, RefusedForResourcesWhoseServerSendsNoUpdates) {
+    FixtureOptions options;
+    options.subscriptions = false;
+    HttpFixture plain(options);
+    GatewayRunner runner(test_config({{"plain", http_upstream(plain.url())}}));
+    const auto refusal = [](const std::function<void()>& request) {
+        try {
+            request();
+        } catch (const mcp::McpError& error) {
+            return error.code();
+        }
+        return 0;
+    };
+    auto legacy = connect_client(runner.url(), false);
+    EXPECT_EQ(refusal([&] { legacy->sync().subscribe_resource("mcpj:plain:fixture://doc/readme"); }),
+              mcp::constants::jsonrpc::g_INVALID_PARAMS);
+    EXPECT_EQ(refusal([&] { legacy->sync().subscribe_resource("mcpj:other:fixture://doc/readme"); }),
+              mcp::constants::jsonrpc::g_RESOURCE_NOT_FOUND);
+    EXPECT_EQ(refusal([&] { legacy->sync().subscribe_resource("fixture://doc/readme"); }),
+              mcp::constants::jsonrpc::g_RESOURCE_NOT_FOUND);
+
+    auto modern = connect_client(runner.url(), true);
+    for (const std::string uri :
+         {"mcpj:plain:fixture://doc/readme", "mcpj:other:fixture://doc/readme"}) {
+        SCOPED_TRACE(uri);
+        mcp::SubscriptionFilter filter;
+        filter.resourceSubscriptions = {uri};
+        EXPECT_EQ(refusal([&] { (void)modern->sync().listen(filter); }),
+                  mcp::constants::jsonrpc::g_INVALID_PARAMS);
+    }
+}
+
+TEST(Subscriptions, RenewedWhenTheServerRestarts) {
+    GatewayRunner runner(test_config({{"leg", stdio_upstream({}, "legacy", {{"max_restarts", 3}})},
+                                      {"mod", stdio_upstream({}, "modern", {{"max_restarts", 3}})}}));
+    auto toucher = connect_client(runner.url(), true);
+    auto client = connect_client(runner.url(), false);
+    auto updates = record_updates(*client);
+    for (const std::string id : {"leg", "mod"}) {
+        SCOPED_TRACE(id);
+        const std::string readme = "mcpj:" + id + ":fixture://doc/readme";
+        client->sync().subscribe_resource(readme);
+        EXPECT_TRUE(touch_until_updated(*toucher, id, "fixture://doc/readme", *updates, readme));
+
+        const std::size_t before = updates->count(readme);
+        (void)call_tool(*toucher, id + "__crash");
+        // The new process may have changed the resource while no update could come: the gateway
+        // reports it as updated.
+        EXPECT_TRUE(GatewayRunner::wait_for([&] { return updates->count(readme) > before; }));
+        EXPECT_TRUE(touch_until_updated(*toucher, id, "fixture://doc/readme", *updates, readme));
     }
 }
 

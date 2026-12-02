@@ -27,6 +27,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -157,6 +158,26 @@ class Gateway {
                                                     mcp::Context& context, nlohmann::json params);
     mcp::Task<mcp::CompleteResult> complete(const mcp::CompleteParams& params);
 
+    /// An upstream resource a client subscribes to.
+    struct SubscriptionTarget {
+        std::shared_ptr<Upstream> upstream;
+        std::string original;  ///< The upstream's URI for it.
+    };
+    /// The target of a subscription to the listed @p uri. Throws the error the client gets:
+    /// @p not_found for a URI no started upstream serves, invalid params when its upstream does
+    /// not send updates.
+    SubscriptionTarget subscription_target(const std::string& uri, int not_found) const;
+    /// resources/subscribe of a client of revision 2025-11-25 or earlier. The upstream stays
+    /// subscribed until the gateway stops: the SDK reports neither a session's end nor which
+    /// session unsubscribes.
+    void subscribe_resource(const std::string& uri);
+    /// A 2026-07-28 subscriptions/listen stream opened or closed: the upstreams are subscribed
+    /// to its resources while it is open.
+    void listen_changed(const mcp::ListenEvent& event);
+    /// Passes an update of @p upstream's resource @p uri on to the subscribed clients.
+    void resource_updated(const std::string& upstream, const std::string& uri);
+    mcp::Task<void> send_update(std::shared_ptr<const std::string> uri);
+
     /// Starts watching @p context while its call is upstream; see sweep_cancelled().
     void watch(std::uint64_t call_id, const mcp::Context* context, const mcp::CancellationToken& token);
     void unwatch(std::uint64_t call_id);
@@ -208,6 +229,12 @@ class Gateway {
     std::mutex watch_mutex_;
     std::unordered_map<std::uint64_t, Watched> watched_;
     bool sweeping_ = false;
+    std::mutex subscriptions_mutex_;
+    /// The listed URIs a client of revision 2025-11-25 or earlier subscribed to; each holds one
+    /// subscription of its upstream.
+    std::set<std::string> pinned_;
+    /// The resources each open subscriptions/listen stream holds a subscription to.
+    std::unordered_map<std::uint64_t, std::vector<SubscriptionTarget>> listened_;
     mcp::Server server_;
 };
 

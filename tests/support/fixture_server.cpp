@@ -209,6 +209,13 @@ void add_fixture_features(mcp::Server& server, std::shared_ptr<FixtureState> sta
                             co_await server.notify_tools_list_changed();
                             co_return text_result("notified");
                         });
+    server.add_raw_tool(
+        make_tool("touch", {{"uri", {{"type", "string"}}}}),
+        [&server](mcp::Context&, const nlohmann::json& args) -> mcp::Task<nlohmann::json> {
+            const auto uri = std::make_shared<const std::string>(args.value("uri", std::string()));
+            co_await server.notify_resource_updated(*uri);
+            co_return text_result("touched");
+        });
     server.add_raw_tool(make_tool("say_env", {{"name", {{"type", "string"}}}}),
                         [](mcp::Context&, const nlohmann::json& args) -> mcp::Task<nlohmann::json> {
                             const char* value = std::getenv(args.value("name", std::string()).c_str());
@@ -332,6 +339,21 @@ void add_fixture_features(mcp::Server& server, std::shared_ptr<FixtureState> sta
                      {"text", "item " + uri.substr(std::string("fixture://item/").size())}});
                 co_return nlohmann::json{{"contents", std::move(contents)}};
             });
+    }
+    if (options.subscriptions) {
+        server.capabilities().resources->subscribe = true;
+        server.on_subscribe([state](const std::string&) { state->subscribed.fetch_add(1); });
+        server.on_unsubscribe([state](const std::string&) { state->unsubscribed.fetch_add(1); });
+        server.on_listen([state](const mcp::ListenEvent& event) {
+            if (event.resource_uris.empty()) {
+                return;
+            }
+            if (event.kind == mcp::ListenEventKind::eOpened) {
+                state->streams_opened.fetch_add(1);
+            } else {
+                state->streams_closed.fetch_add(1);
+            }
+        });
     }
 }
 
