@@ -113,6 +113,8 @@ def summarize(folder: Path) -> dict[str, Any]:
         if mode == "paced":
             summary["rates"] = manifest["settings"]["rates"]
     else:
+        settings = manifest.get("settings", {})
+        summary["settings"] = {key: settings.get(key) for key in ("count", "servers")}
         fields = SESSION_FIELDS if mode == "sessions" else STARTUP_FIELDS
         summary[mode] = {cell: group([r for r in results if r["cell"] == cell], fields)
                          for cell in sorted({r["cell"] for r in results})}
@@ -238,8 +240,12 @@ def markdown(summary: dict[str, Any]) -> str:
     elif mode == "paced":
         lines += paced_tables(summary)
     elif mode == "sessions":
+        count = summary.get("settings", {}).get("count")
+        lines += [f"### {number(count)} idle sessions of {ERA_TITLES['legacy']}", ""]
         lines += sessions_table(summary["sessions"])
     else:
+        servers = summary.get("settings", {}).get("servers")
+        lines += [f"### Start with {number(servers)} launched servers", ""]
         lines += startup_table(summary["startup"])
     return "\n".join(lines).rstrip() + "\n"
 

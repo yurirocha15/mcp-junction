@@ -92,6 +92,22 @@ Results of different runs are never combined.
 python3 bench/summarize.py <result folder>
 ```
 
+The four folders of one official run become the repository's `bench/RESULTS.md`, which starts
+with what their manifests record about the run. The script refuses folders that ran another
+profile, other commits or other images, or that did not complete:
+
+```console
+python3 bench/publish_results.py bench/RESULTS.md <capacity> <paced> <sessions> <startup>
+```
+
+The README cites rows of those tables between `<!-- benchmark: begin -->` and
+`<!-- benchmark: end -->`. `check_readme_numbers.py`, which CI runs, fails when a row there is not
+in `bench/RESULTS.md` under the same heading, or when the text around the tables names a figure:
+
+```console
+python3 bench/check_readme_numbers.py
+```
+
 The tests of the driver, the gate and the summaries start no container:
 
 ```console

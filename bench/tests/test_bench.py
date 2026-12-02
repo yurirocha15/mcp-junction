@@ -14,7 +14,9 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import cells  # noqa: E402
+import check_readme_numbers  # noqa: E402
 import fetch_harness  # noqa: E402
+import publish_results  # noqa: E402
 import run_gateway  # noqa: E402
 import summarize  # noqa: E402
 import verify_gateway  # noqa: E402
@@ -317,6 +319,104 @@ def test_paced_table_counts_requests_not_started_on_time(tmp_path: Path) -> None
     text = (tmp_path / "RESULTS.md").read_text()
     assert "| Not started on time |" in text
     assert "| junction | 1.25 / 2.00 / 3.00 | 0.25 / 1.00 | 0.050 | 12.0 | 164 |" in text
+
+
+# --- Published results and the README -----------------------------------------------------------
+
+
+def official_folder(root: Path, mode: str, minute: int, **changes: object) -> Path:
+    folder = root / mode
+    manifest = {
+        "mode": mode, "status": "complete",
+        "profile": {"name": "official", "rounds": 3, "warmup_s": 30, "measure_s": 300},
+        "started": f"2026-12-02T00:{minute:02d}:00+00:00",
+        "finished": f"2026-12-02T00:{minute + 1:02d}:00+00:00",
+        "settings": {"count": 5000, "servers": 8, "rates": {"modern": {"echo": 5000}}},
+        "host": {"cpu_model": "Test CPU", "cpus": 24, "kernel": "7.0.0", "docker": "29.9.2"},
+        "limits": {"gateway": {"cpus": 2, "memory_bytes": 2 << 30}, "upstream": {"cpus": 4},
+                   "k6": {"cpus": 12, "vus": 50}},
+        "cpu_sets": {"gateway": [10, 11]},
+        "junction": {"commit": "a" * 40, "dirty": False},
+        "sdk": {"commit": "b" * 40}, "harness": {"commit": "b" * 40},
+        "competitors": {"agentgateway": {"version": "v1.7.0"},
+                        "docker-mcp-gateway": {"version": "v0.44.3"}},
+        "k6": {"version": "v2.4.0", "image": "grafana/k6@sha256:1"},
+        "images": {"junction": {"id": "sha256:1"}},
+    }
+    manifest.update(changes)
+    folder.mkdir()
+    (folder / "manifest.json").write_text(json.dumps(manifest))
+    write_result(folder, "round-1", "junction", status="ok", ops_per_s=1000.0, cpu_ms_per_op=0.1,
+                 latency_ms={"p50": 1.0, "p95": 1.5, "p99": 2.0}, sessions_alive=5000,
+                 ready_s={"median": 0.5, "max": 0.7})
+    return folder
+
+
+def test_published_results_hold_one_run_and_refuse_another(tmp_path: Path) -> None:
+    folders = [official_folder(tmp_path, mode, index) for index, mode in
+               enumerate(("capacity", "paced", "sessions", "startup"))]
+    out = tmp_path / "RESULTS.md"
+    publish_results.publish(out, folders)
+    text = out.read_text()
+    assert text.startswith("# Benchmark results")
+    assert "mcp-junction aaaaaaaaaaaa with mcp-cpp-sdk bbbbbbbbbbbb" in text
+    assert "from 2026-12-02T00:00:00+00:00 to 2026-12-02T00:04:00+00:00" in text
+    assert "### tools/call, small result, protocol revision 2026-07-28" in text
+    assert "### 5,000 idle sessions of protocol revision 2025-11-25" in text
+    assert "### Start with 8 launched servers" in text
+
+    other = tmp_path / "other"
+    other.mkdir()
+    changed = official_folder(other, "sessions", 2, junction={"commit": "c" * 40, "dirty": False})
+    with pytest.raises(publish_results.RunError, match="junction.commit"):
+        publish_results.publish(out, [folders[0], folders[1], changed, folders[3]])
+    validate = tmp_path / "validate"
+    validate.mkdir()
+    short = official_folder(validate, "startup", 3, profile={"name": "validate"})
+    with pytest.raises(publish_results.RunError, match="validate profile"):
+        publish_results.publish(out, [*folders[:3], short])
+    with pytest.raises(publish_results.RunError, match="missing modes: startup"):
+        publish_results.publish(out, folders[:3])
+
+
+RESULTS_TEXT = """# Benchmark results
+
+### A
+
+| Cell | Value |
+|---|---:|
+| junction | 1.0 |
+| other | 2.0 |
+
+### B
+
+| Cell | Value |
+|---|---:|
+| junction | 3.0 |
+"""
+
+
+def readme_with(body: str) -> str:
+    return f"Intro with 42 in it.\n\n{check_readme_numbers.BEGIN}\n{body}{check_readme_numbers.END}\n"
+
+
+def test_readme_numbers_must_be_rows_of_the_results() -> None:
+    table = "| Cell | Value |\n|---|---:|\n"
+    good = readme_with(f"In revision 2026-07-28:\n\n### A\n\n{table}| junction | 1.0 |\n")
+    assert check_readme_numbers.problems(good, RESULTS_TEXT) == []
+    assert check_readme_numbers.problems("No section.\n", RESULTS_TEXT) == []
+
+    moved = readme_with(f"### A\n\n{table}| junction | 3.0 |\n")
+    assert check_readme_numbers.problems(moved, RESULTS_TEXT) == [
+        "under 'A', RESULTS.md has no row '| junction | 3.0 |'"]
+    unknown = readme_with(f"### C\n\n{table}| junction | 1.0 |\n")
+    assert "no table of RESULTS.md has the heading 'C'" in check_readme_numbers.problems(
+        unknown, RESULTS_TEXT)[0]
+    figure = readme_with(f"It is 2 times as fast.\n\n### A\n\n{table}| junction | 1.0 |\n")
+    assert check_readme_numbers.problems(figure, RESULTS_TEXT) == [
+        "the text names a figure outside the tables: 'It is 2 times as fast.'"]
+    with pytest.raises(ValueError):
+        check_readme_numbers.problems(f"{check_readme_numbers.BEGIN}\n| x |\n", RESULTS_TEXT)
 
 
 # --- Container ends -----------------------------------------------------------------------------
