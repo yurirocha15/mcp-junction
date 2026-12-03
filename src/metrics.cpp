@@ -34,6 +34,17 @@ void sample(std::string& out, std::string_view name, std::string_view labels,
 
 std::string upstream_label(const std::string& id) { return "upstream=\"" + id + "\""; }
 
+/// One metric with a sample per upstream: what @p value reads from that upstream's metrics.
+template <typename Read>
+void per_upstream(std::string& out,
+                  const std::map<std::string, std::unique_ptr<UpstreamMetrics>, std::less<>>& upstreams,
+                  std::string_view name, std::string_view type, std::string_view help, Read value) {
+    header(out, name, type, help);
+    for (const auto& [id, upstream] : upstreams) {
+        sample(out, name, upstream_label(id), std::to_string(value(*upstream)));
+    }
+}
+
 }  // namespace
 
 std::string_view method_label(Method method) {
@@ -141,41 +152,25 @@ std::string Metrics::render() const {
         upstream->upstream_seconds.render(out, "junction_call_seconds",
                                           upstream_label(id) + ",part=\"upstream\"");
     }
-    header(out, "junction_upstream_up", "gauge", "Whether the upstream is available (1) or not (0).");
-    for (const auto& [id, upstream] : upstreams_) {
-        sample(out, "junction_upstream_up", upstream_label(id), std::to_string(upstream->up.load()));
-    }
-    header(out, "junction_catalog_items", "gauge",
-           "Tools, prompts and resources listed for the upstream.");
-    for (const auto& [id, upstream] : upstreams_) {
-        sample(out, "junction_catalog_items", upstream_label(id),
-               std::to_string(upstream->catalog_items.load()));
-    }
-    header(out, "junction_catalog_excluded_total", "counter",
-           "Catalog entries of the upstream left out.");
-    for (const auto& [id, upstream] : upstreams_) {
-        sample(out, "junction_catalog_excluded_total", upstream_label(id),
-               std::to_string(upstream->catalog_excluded.load()));
-    }
-    header(out, "junction_catalog_trimmed_total", "counter",
-           "Descriptions cut to the configured length.");
-    for (const auto& [id, upstream] : upstreams_) {
-        sample(out, "junction_catalog_trimmed_total", upstream_label(id),
-               std::to_string(upstream->catalog_trimmed.load()));
-    }
-    header(out, "junction_catalog_stale", "gauge",
-           "Whether the upstream reported a changed list since the gateway read it (1); a restart "
-           "reads it again.");
-    for (const auto& [id, upstream] : upstreams_) {
-        sample(out, "junction_catalog_stale", upstream_label(id),
-               std::to_string(upstream->catalog_stale.load()));
-    }
-    header(out, "junction_upstream_restarts_total", "counter",
-           "Times a session with the upstream was started again after it was first ready.");
-    for (const auto& [id, upstream] : upstreams_) {
-        sample(out, "junction_upstream_restarts_total", upstream_label(id),
-               std::to_string(upstream->restarts.load()));
-    }
+    per_upstream(out, upstreams_, "junction_upstream_up", "gauge",
+                 "Whether the upstream is available (1) or not (0).",
+                 [](const UpstreamMetrics& upstream) { return upstream.up.load(); });
+    per_upstream(out, upstreams_, "junction_catalog_items", "gauge",
+                 "Tools, prompts and resources listed for the upstream.",
+                 [](const UpstreamMetrics& upstream) { return upstream.catalog_items.load(); });
+    per_upstream(out, upstreams_, "junction_catalog_excluded_total", "counter",
+                 "Catalog entries of the upstream left out.",
+                 [](const UpstreamMetrics& upstream) { return upstream.catalog_excluded.load(); });
+    per_upstream(out, upstreams_, "junction_catalog_trimmed_total", "counter",
+                 "Descriptions cut to the configured length.",
+                 [](const UpstreamMetrics& upstream) { return upstream.catalog_trimmed.load(); });
+    per_upstream(out, upstreams_, "junction_catalog_stale", "gauge",
+                 "Whether the upstream reported a changed list since the gateway read it (1); a "
+                 "restart reads it again.",
+                 [](const UpstreamMetrics& upstream) { return upstream.catalog_stale.load(); });
+    per_upstream(out, upstreams_, "junction_upstream_restarts_total", "counter",
+                 "Times a session with the upstream was started again after it was first ready.",
+                 [](const UpstreamMetrics& upstream) { return upstream.restarts.load(); });
     header(out, "junction_stdio_children", "gauge",
            "Server processes the gateway launched that are running.");
     sample(out, "junction_stdio_children", "", std::to_string(stdio_children_.load()));

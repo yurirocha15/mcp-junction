@@ -678,11 +678,6 @@ std::string ClientTokenChecker::jwks_uri() const {
     return jwks_uri_;
 }
 
-std::size_t ClientTokenChecker::key_count() const {
-    const auto set = keys();
-    return set ? set->keys.size() : 0;
-}
-
 std::optional<ClientTokenChecker::Accepted> ClientTokenChecker::remembered(const std::string& digest) {
     std::scoped_lock lock(mutex_);
     const auto it = remembered_.find(digest);

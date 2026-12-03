@@ -58,9 +58,6 @@ class ClientTokenChecker : public std::enable_shared_from_this<ClientTokenChecke
     /// The protected resource metadata the gateway publishes.
     [[nodiscard]] mcp::ProtectedResourceMetadataConfig metadata() const;
 
-    /// The keys currently held.
-    [[nodiscard]] std::size_t key_count() const;
-
    private:
     struct Key;
     struct KeySet;

@@ -212,7 +212,8 @@ struct Config {
 
     std::vector<UpstreamConfig> upstreams;
 
-    /// Every value resolved from `${NAME}` or `file:`, so output can be cleaned of them.
+    /// The client tokens, the upstreams' bearer tokens and OAuth credentials, and every value
+    /// resolved from `${NAME}` or `file:`, so output can be cleaned of them.
     std::vector<std::string> secrets;
 
     /// Clients authenticate, with a configured token or an OAuth access token; without either the

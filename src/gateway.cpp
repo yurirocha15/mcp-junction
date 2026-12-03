@@ -41,7 +41,8 @@ namespace junction {
 namespace {
 
 constexpr std::size_t g_MAX_DETAIL_CHARS = 1000;
-constexpr std::chrono::milliseconds g_CHILD_POLL{10};
+/// How often a shutdown looks whether the calls in flight, or the launched servers, have ended.
+constexpr std::chrono::milliseconds g_SHUTDOWN_POLL{10};
 /// How often the calls in flight are checked for a client's cancellation.
 constexpr std::chrono::milliseconds g_CANCEL_SWEEP{25};
 /// The events a client session of revision 2025-11-25 or earlier keeps for resuming its streams.
@@ -382,7 +383,7 @@ mcp::Task<void> Gateway::wait_for_calls(std::chrono::milliseconds timeout) {
     boost::asio::steady_timer timer(executor);
     const auto until = std::chrono::steady_clock::now() + timeout;
     while (global_limit_.in_flight() > 0 && std::chrono::steady_clock::now() < until) {
-        timer.expires_after(g_CHILD_POLL);
+        timer.expires_after(g_SHUTDOWN_POLL);
         boost::system::error_code ignored;
         co_await timer.async_wait(boost::asio::redirect_error(boost::asio::use_awaitable, ignored));
     }
@@ -636,9 +637,8 @@ void Gateway::register_catalog(const std::shared_ptr<Upstream>& upstream, Catalo
         try {
             server_.add_resource<nlohmann::json, nlohmann::json>(
                 entry.resource,
-                [this, route](mcp::Context& context,
-                              nlohmann::json params) -> mcp::Task<nlohmann::json> {
-                    return forward_resource(route, context, std::move(params));
+                [this, route](mcp::Context& context, nlohmann::json) -> mcp::Task<nlohmann::json> {
+                    return forward_resource(route, context);
                 });
             ++registered;
         } catch (const std::exception& error) {
@@ -881,8 +881,7 @@ mcp::Task<nlohmann::json> Gateway::forward_prompt(std::shared_ptr<const Route> r
 }
 
 mcp::Task<nlohmann::json> Gateway::forward_resource(std::shared_ptr<const Route> route,
-                                                    mcp::Context& context, nlohmann::json params) {
-    (void)params;
+                                                    mcp::Context& context) {
     nlohmann::json upstream_params = nlohmann::json::object();
     upstream_params["uri"] = route->original;
     Forwarded forwarded =
@@ -921,7 +920,7 @@ mcp::Task<nlohmann::json> Gateway::forward_template_read(std::shared_ptr<const R
         resource_not_found(context, params.value("uri", ""),
                            "the URI names no resource of this template's server");
     }
-    co_return co_await forward_resource(std::move(read), context, std::move(params));
+    co_return co_await forward_resource(std::move(read), context);
 }
 
 mcp::Task<mcp::CompleteResult> Gateway::complete(const mcp::CompleteParams& params) {
@@ -1127,11 +1126,8 @@ void Gateway::begin_drain() {
     logger_->info("gateway_draining", {{"drain_timeout_ms", config_.drain_timeout.count()}});
 }
 
-mcp::Task<void> Gateway::shutdown() {
+std::vector<std::shared_ptr<Upstream>> Gateway::close_services() {
     draining_ = true;
-    if (stopped_) {
-        co_return;
-    }
     std::vector<std::shared_ptr<Upstream>> upstreams;
     {
         std::scoped_lock lock(state_mutex_);
@@ -1153,6 +1149,15 @@ mcp::Task<void> Gateway::shutdown() {
     for (const auto& upstream : upstreams) {
         upstream->close();
     }
+    return upstreams;
+}
+
+mcp::Task<void> Gateway::shutdown() {
+    draining_ = true;
+    if (stopped_) {
+        co_return;
+    }
+    const auto upstreams = close_services();
     // The launched servers are asked to exit; each gets its standard input closed, then SIGTERM,
     // then SIGKILL. The wait is shared, so it does not grow with their number.
     const auto children = [&upstreams] {
@@ -1166,7 +1171,7 @@ mcp::Task<void> Gateway::shutdown() {
     boost::asio::steady_timer timer(executor);
     const auto deadline = std::chrono::steady_clock::now() + config_.upstream_close_timeout;
     while (children() > 0 && std::chrono::steady_clock::now() < deadline) {
-        timer.expires_after(g_CHILD_POLL);
+        timer.expires_after(g_SHUTDOWN_POLL);
         boost::system::error_code ignored;
         co_await timer.async_wait(boost::asio::redirect_error(boost::asio::use_awaitable, ignored));
     }
@@ -1178,23 +1183,8 @@ mcp::Task<void> Gateway::shutdown() {
 }
 
 void Gateway::close_now() {
-    draining_ = true;
-    std::vector<std::shared_ptr<Upstream>> upstreams;
-    {
-        std::scoped_lock lock(state_mutex_);
-        upstreams = upstreams_;
-    }
-    cancel_hangup_wait();
-    if (oauth_) {
-        oauth_->stop();
-    }
-    if (admin_) {
-        admin_->close();
-        admin_.reset();
-    }
     std::int64_t children = 0;
-    for (const auto& upstream : upstreams) {
-        upstream->close();
+    for (const auto& upstream : close_services()) {
         upstream->release();
         children += upstream->running_children();
     }

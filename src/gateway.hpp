@@ -129,6 +129,9 @@ class Gateway {
     /// Closes the admin listener and the upstreams at once, for a loop that a deadline ended
     /// before shutdown() finished.
     void close_now();
+    /// The steps shutdown() and close_now() share: stops new calls and the waits that start
+    /// work, closes the admin listener, and closes the upstreams, which it returns.
+    std::vector<std::shared_ptr<Upstream>> close_services();
     void begin_drain();
     mcp::Task<void> shutdown();
     void register_catalog(const std::shared_ptr<Upstream>& upstream, Catalog& catalog);
@@ -148,7 +151,7 @@ class Gateway {
     mcp::Task<nlohmann::json> forward_prompt(std::shared_ptr<const Route> route, mcp::Context& context,
                                              nlohmann::json params);
     mcp::Task<nlohmann::json> forward_resource(std::shared_ptr<const Route> route,
-                                               mcp::Context& context, nlohmann::json params);
+                                               mcp::Context& context);
     /// The route of a read of the URI in @p params, which a client expanded from the template of
     /// @p route; null when the URI does not name a resource of the template's upstream.
     static std::shared_ptr<const Route> template_read_route(const Route& route,

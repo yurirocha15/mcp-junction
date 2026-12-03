@@ -181,6 +181,15 @@ std::string read_secret_file(const std::filesystem::path& path, const std::strin
     return value;
 }
 
+/// @p value as a path, taken relative to the directory of the configuration file.
+std::filesystem::path config_path(const std::string& source, const std::string& value) {
+    std::filesystem::path path(value);
+    if (path.is_relative()) {
+        path = std::filesystem::path(source).parent_path() / path;
+    }
+    return path;
+}
+
 /// Resolves `${NAME}` (a variable of the gateway's environment) and `file:PATH` (the file's
 /// text); any other value is taken as it is.
 std::string resolve_value(const std::string& source, const std::string& key, const std::string& value,
@@ -195,11 +204,7 @@ std::string resolve_value(const std::string& source, const std::string& key, con
         return *resolved;
     }
     if (value.rfind("file:", 0) == 0) {
-        std::filesystem::path path(value.substr(5));
-        if (path.is_relative()) {
-            path = std::filesystem::path(source).parent_path() / path;
-        }
-        std::string resolved = read_secret_file(path, key);
+        std::string resolved = read_secret_file(config_path(source, value.substr(5)), key);
         secrets.push_back(resolved);
         return resolved;
     }
@@ -222,15 +227,6 @@ std::string url_host(std::string_view url) {
         return std::string(url.substr(1, close == std::string_view::npos ? close : close - 1));
     }
     return std::string(url.substr(0, url.find(':')));
-}
-
-/// @p value as a path, taken relative to the directory of the configuration file.
-std::filesystem::path config_path(const std::string& source, const std::string& value) {
-    std::filesystem::path path(value);
-    if (path.is_relative()) {
-        path = std::filesystem::path(source).parent_path() / path;
-    }
-    return path;
 }
 
 std::vector<std::filesystem::path> config_paths(const std::string& source,
@@ -410,15 +406,15 @@ ClientOAuth parse_client_oauth(const std::string& source, const Section& auth,
                     [](const std::string& type) { return type != "at+jwt" && type != "jwt"; })) {
         throw ConfigError(source, section.key("token_types"), "must list \"at+jwt\", \"JWT\" or both");
     }
-    for (const auto* name : {"scopes_supported", "required_scopes"}) {
-        auto& scopes = std::string_view(name) == "scopes_supported" ? oauth.scopes_supported
-                                                                    : oauth.required_scopes;
+    const auto read_scopes = [&](const char* name, std::vector<std::string>& scopes) {
         section.read(name, scopes);
         if (!std::all_of(scopes.begin(), scopes.end(), is_scope_token)) {
             throw ConfigError(source, section.key(name),
                               "must list scopes of printable characters without spaces or quotes");
         }
-    }
+    };
+    read_scopes("scopes_supported", oauth.scopes_supported);
+    read_scopes("required_scopes", oauth.required_scopes);
     section.read("principal_claim", oauth.principal_claim);
     if (oauth.principal_claim.empty()) {
         throw ConfigError(source, section.key("principal_claim"), "must name a claim");
@@ -531,10 +527,10 @@ UpstreamOAuth parse_oauth(const std::string& source, const std::string& key,
         }
     }
     if (!oauth.private_key.empty()) {
-        mcp::auth::PrivateKeyJwtConfig key;
-        key.private_key_pem = oauth.private_key;
+        mcp::auth::PrivateKeyJwtConfig signing;
+        signing.private_key_pem = oauth.private_key;
         try {
-            (void)mcp::auth::choose_signing_algorithm(key, std::nullopt);
+            (void)mcp::auth::choose_signing_algorithm(signing, std::nullopt);
         } catch (const std::exception&) {
             throw ConfigError(source, section.key("private_key"),
                               "is not an RSA key of 2048 bits or more, or a P-256 EC key, in PEM");

@@ -83,9 +83,6 @@ class CatalogBuilder {
     void add_resource(const nlohmann::json& entry);
     void add_resource_template(const nlohmann::json& entry);
 
-    /// Counts a tool the SDK client left out of the page it returned.
-    void count_excluded() { ++catalog_.excluded; }
-
     [[nodiscard]] Catalog finish() && { return std::move(catalog_); }
 
    private:

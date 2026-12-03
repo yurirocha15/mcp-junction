@@ -113,18 +113,9 @@ class Metrics {
     void config_reloaded(bool applied) {
         reloads_[applied ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
     }
-    [[nodiscard]] std::uint64_t config_reloads(bool applied) const {
-        return reloads_[applied ? 0 : 1].load(std::memory_order_relaxed);
-    }
     /// Counts a fetch of the OAuth issuer's keys, done or failed.
     void oauth_keys_fetched(bool done) {
         key_fetches_[done ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
-    }
-    [[nodiscard]] std::uint64_t oauth_key_fetches(bool done) const {
-        return key_fetches_[done ? 0 : 1].load(std::memory_order_relaxed);
-    }
-    [[nodiscard]] std::uint64_t auth_failures() const {
-        return auth_failures_.load(std::memory_order_relaxed);
     }
     void child_started() { stdio_children_.fetch_add(1, std::memory_order_relaxed); }
     void child_ended() { stdio_children_.fetch_sub(1, std::memory_order_relaxed); }
