@@ -554,9 +554,9 @@ mcp::Task<nlohmann::json> Upstream::request(std::string_view method, nlohmann::j
         throw mcp::McpError(mcp::constants::jsonrpc::g_CONNECTION_CLOSED,
                             "no session with the upstream is up");
     }
-    const std::optional<nlohmann::json> request_params(std::in_place, std::move(params));
+    std::optional<nlohmann::json> request_params(std::in_place, std::move(params));
     try {
-        co_return co_await client->send_request(method, request_params, options);
+        co_return co_await client->send_request(method, std::move(request_params), options);
     } catch (const mcp::McpError& error) {
         // A client whose read loop stopped stays closed: rebuild its session.
         if (error.code() == mcp::constants::jsonrpc::g_CONNECTION_CLOSED &&
