@@ -846,6 +846,37 @@ TEST(Subscriptions, AClientCannotEndTheUpdatesOfAnother) {
     EXPECT_EQ(upstream.state().unsubscribed.load(), 0U);
 }
 
+TEST(Subscriptions, ASessionsSubscriptionEndsWithItsUnsubscribeOrItsEnd) {
+    HttpFixture upstream;
+    GatewayRunner runner(test_config({{"mod", http_upstream(upstream.url(), "modern")},
+                                      {"leg", http_upstream(upstream.url(), "legacy")}}));
+    const std::vector<std::string> uris = {"mcpj:mod:fixture://doc/readme",
+                                           "mcpj:leg:fixture://doc/readme"};
+    auto& state = upstream.state();
+
+    auto first = connect_client(runner.url(), false);
+    for (const auto& uri : uris) {
+        first->sync().subscribe_resource(uri);
+    }
+    EXPECT_TRUE(GatewayRunner::wait_for(
+        [&] { return state.streams_opened.load() == 1 && state.subscribed.load() == 1; }));
+    for (const auto& uri : uris) {
+        first->sync().unsubscribe_resource(uri);
+    }
+    EXPECT_TRUE(GatewayRunner::wait_for(
+        [&] { return state.streams_closed.load() == 1 && state.unsubscribed.load() == 1; }));
+
+    auto second = connect_client(runner.url(), false);
+    for (const auto& uri : uris) {
+        second->sync().subscribe_resource(uri);
+    }
+    EXPECT_TRUE(GatewayRunner::wait_for(
+        [&] { return state.streams_opened.load() == 2 && state.subscribed.load() == 2; }));
+    second->close();
+    EXPECT_TRUE(GatewayRunner::wait_for(
+        [&] { return state.streams_closed.load() == 2 && state.unsubscribed.load() == 2; }));
+}
+
 TEST(Subscriptions, RefusedForResourcesWhoseServerSendsNoUpdates) {
     FixtureOptions options;
     options.subscriptions = false;

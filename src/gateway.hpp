@@ -24,10 +24,10 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -170,10 +170,13 @@ class Gateway {
     /// @p not_found for a URI no started upstream serves, invalid params when its upstream does
     /// not send updates.
     SubscriptionTarget subscription_target(const std::string& uri, int not_found) const;
-    /// resources/subscribe of a client of revision 2025-11-25 or earlier. The upstream stays
-    /// subscribed until the gateway stops: the SDK reports neither a session's end nor which
-    /// session unsubscribes.
-    void subscribe_resource(const std::string& uri);
+    /// resources/subscribe of a client of revision 2025-11-25 or earlier: the session holds one
+    /// subscription of the upstream to the resource until it unsubscribes or ends.
+    void subscribe_resource(const mcp::Context& context, const std::string& uri);
+    /// resources/unsubscribe: ends the subscription the session holds, when it holds one.
+    void unsubscribe_resource(const mcp::Context& context, const std::string& uri);
+    /// The session @p session_key ended: the subscriptions it held end with it.
+    void session_ended(std::uint64_t session_key);
     /// A 2026-07-28 subscriptions/listen stream opened or closed: the upstreams are subscribed
     /// to its resources while it is open.
     void listen_changed(const mcp::ListenEvent& event);
@@ -233,9 +236,9 @@ class Gateway {
     std::unordered_map<std::uint64_t, Watched> watched_;
     bool sweeping_ = false;
     std::mutex subscriptions_mutex_;
-    /// The listed URIs a client of revision 2025-11-25 or earlier subscribed to; each holds one
-    /// subscription of its upstream.
-    std::set<std::string> pinned_;
+    /// The listed resources each session of revision 2025-11-25 or earlier subscribed to; each
+    /// holds one subscription of its upstream.
+    std::unordered_map<std::uint64_t, std::map<std::string, SubscriptionTarget>> subscribed_;
     /// The resources each open subscriptions/listen stream holds a subscription to.
     std::unordered_map<std::uint64_t, std::vector<SubscriptionTarget>> listened_;
     mcp::Server server_;

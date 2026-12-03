@@ -88,11 +88,11 @@ server's own URI and in the server's revision. It refuses a subscription to a re
 serves, or whose server does not declare subscriptions, and to a new resource of a server that
 already has 4096 subscribed resources.
 
-The gateway keeps the server subscribed while a stream that names the resource is open, and,
-once a client of an earlier revision has subscribed to it, until the gateway stops. Updates
-still go only to the clients subscribed at the time. After a server restarts, the gateway
-subscribes again and reports each subscribed resource as updated, as changes may have been
-missed meanwhile. An update of a resource no client subscribed to is counted as dropped.
+The gateway keeps the server subscribed while a client still wants the resource: a stream that
+names it is open, or a client of an earlier revision subscribed to it and has neither
+unsubscribed nor ended its session. After a server restarts, the gateway subscribes again and
+reports each subscribed resource as updated, as changes may have been missed meanwhile. An
+update of a resource no client subscribed to is counted as dropped.
 
 ## Admin endpoint
 

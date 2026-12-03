@@ -203,10 +203,13 @@ Gateway::Gateway(Config config, std::shared_ptr<Logger> logger, EnvLookup env)
         [this](const mcp::CompleteParams& params) -> mcp::Task<mcp::CompleteResult> {
             return complete(params);
         });
-    // resources/unsubscribe is not counted: the SDK reports it without the session, also from a
-    // session that never subscribed, so one client could end another's updates.
-    server_.on_subscribe(
-        [this](const mcp::Context&, std::string_view uri) { subscribe_resource(std::string(uri)); });
+    server_.on_subscribe([this](const mcp::Context& context, std::string_view uri) {
+        subscribe_resource(context, std::string(uri));
+    });
+    server_.on_unsubscribe([this](const mcp::Context& context, std::string_view uri) {
+        unsubscribe_resource(context, std::string(uri));
+    });
+    server_.on_session_end([this](std::uint64_t session_key) { session_ended(session_key); });
     server_.on_listen([this](const mcp::ListenEvent& event) { listen_changed(event); });
 }
 
@@ -994,20 +997,59 @@ Gateway::SubscriptionTarget Gateway::subscription_target(const std::string& uri,
     return target;
 }
 
-void Gateway::subscribe_resource(const std::string& uri) {
+void Gateway::subscribe_resource(const mcp::Context& context, const std::string& uri) {
     // Only revisions before 2026-07-28 have resources/subscribe, and they name a missing resource
     // with a code of their own.
     auto target = subscription_target(uri, mcp::constants::jsonrpc::g_RESOURCE_NOT_FOUND);
     std::scoped_lock lock(subscriptions_mutex_);
-    if (pinned_.contains(uri)) {
+    auto& held = subscribed_[context.session_key()];
+    if (held.contains(uri)) {
         return;
     }
     if (!target.upstream->subscribe(target.original)) {
+        if (held.empty()) {
+            subscribed_.erase(context.session_key());
+        }
         throw mcp::RequestError(mcp::constants::jsonrpc::g_INVALID_PARAMS,
                                 "too many resources of this server are subscribed",
                                 nlohmann::json{{"uri", uri}});
     }
-    pinned_.insert(uri);
+    held.emplace(uri, std::move(target));
+}
+
+void Gateway::unsubscribe_resource(const mcp::Context& context, const std::string& uri) {
+    std::optional<SubscriptionTarget> ended;
+    {
+        std::scoped_lock lock(subscriptions_mutex_);
+        const auto session = subscribed_.find(context.session_key());
+        if (session == subscribed_.end()) {
+            return;
+        }
+        auto node = session->second.extract(uri);
+        if (node.empty()) {
+            return;
+        }
+        ended = std::move(node.mapped());
+        if (session->second.empty()) {
+            subscribed_.erase(session);
+        }
+    }
+    ended->upstream->unsubscribe(ended->original);
+}
+
+void Gateway::session_ended(std::uint64_t session_key) {
+    std::map<std::string, SubscriptionTarget> ended;
+    {
+        std::scoped_lock lock(subscriptions_mutex_);
+        auto node = subscribed_.extract(session_key);
+        if (node.empty()) {
+            return;
+        }
+        ended = std::move(node.mapped());
+    }
+    for (const auto& [uri, target] : ended) {
+        target.upstream->unsubscribe(target.original);
+    }
 }
 
 void Gateway::listen_changed(const mcp::ListenEvent& event) {
