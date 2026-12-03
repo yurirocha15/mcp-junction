@@ -500,15 +500,14 @@ std::shared_ptr<mcp::Client> Upstream::pick() {
     return nullptr;
 }
 
-mcp::Task<nlohmann::json> Upstream::request(std::string_view method, const nlohmann::json& params,
+mcp::Task<nlohmann::json> Upstream::request(std::string_view method, nlohmann::json params,
                                             const mcp::RequestOptions& options) {
     auto client = pick();
     if (!client) {
         throw mcp::McpError(mcp::constants::jsonrpc::g_CONNECTION_CLOSED,
                             "no session with the upstream is up");
     }
-    // nlohmann_json before 3.12 cannot convert a const json to an optional implicitly.
-    const std::optional<nlohmann::json> request_params(std::in_place, params);
+    const std::optional<nlohmann::json> request_params(std::in_place, std::move(params));
     try {
         co_return co_await client->send_request(method, request_params, options);
     } catch (const mcp::McpError& error) {

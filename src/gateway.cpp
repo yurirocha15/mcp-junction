@@ -731,11 +731,12 @@ mcp::Task<Gateway::Forwarded> Gateway::forward(std::shared_ptr<const Route> rout
             }
             try {
                 if (bridge) {
-                    auto request = upstream.request(method_label(method), params, options);
+                    auto request = upstream.request(method_label(method), std::move(params), options);
                     forwarded.result = co_await InputBridge::run(bridge, std::move(request), *context,
                                                                  *options.cancellation);
                 } else {
-                    forwarded.result = co_await upstream.request(method_label(method), params, options);
+                    forwarded.result =
+                        co_await upstream.request(method_label(method), std::move(params), options);
                 }
             } catch (const mcp::McpError& error) {
                 if (bridge && bridge->timed_out()) {

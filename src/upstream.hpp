@@ -82,7 +82,7 @@ class Upstream : public std::enable_shared_from_this<Upstream> {
     /// Sends @p method to the next session that is up, and returns the result. Throws McpError
     /// as Client::send_request() does, with mcp::constants::jsonrpc::g_CONNECTION_CLOSED when no
     /// session is up.
-    mcp::Task<nlohmann::json> request(std::string_view method, const nlohmann::json& params,
+    mcp::Task<nlohmann::json> request(std::string_view method, nlohmann::json params,
                                       const mcp::RequestOptions& options = {});
 
     /// Whether the upstream declared the completions capability when it last connected.
