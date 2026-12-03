@@ -334,6 +334,34 @@ TEST(BindPolicy, NonLoopbackNeedsAuthOrExplicitFlag) {
     EXPECT_NE(runner.port(), 0);
 }
 
+TEST(BindPolicy, OnlyLoopbackAddressesAreLoopback) {
+    for (const char* host : {"localhost", "127.0.0.1", "127.255.0.9", "::1", "[::1]"}) {
+        EXPECT_TRUE(is_loopback_host(host)) << host;
+    }
+    for (const char* host : {"127.example.com", "127.0.0.1.example.com", "127.1", "10.0.0.1", "::2",
+                             "[::1", "localhost.example.com", ""}) {
+        EXPECT_FALSE(is_loopback_host(host)) << host;
+    }
+    nlohmann::json named = one_upstream();
+    named["listen"] = {{"host", "127.example.com"}};
+    try {
+        (void)parse_config(named, "a.json", fake_env({}));
+        FAIL() << "a host name was taken for a loopback address";
+    } catch (const ConfigError& error) {
+        EXPECT_EQ(error.key(), "listen.host");
+    }
+    nlohmann::json bearer = {
+        {"upstreams",
+         {{"web",
+           {{"url", "http://127.example.com/mcp"}, {"bearer_token", "token-0123456789abcdef"}}}}}};
+    try {
+        (void)parse_config(bearer, "a.json", fake_env({}));
+        FAIL() << "a bearer token over http:// to a host name was accepted";
+    } catch (const ConfigError& error) {
+        EXPECT_EQ(error.key(), "upstreams.web.bearer_token");
+    }
+}
+
 TEST(SupervisorBackoff, DoublesUpToTheCapWithBoundedJitter) {
     using std::chrono::milliseconds;
     EXPECT_EQ(restart_backoff(0, milliseconds(1000), milliseconds(60000), 0.5), milliseconds(1000));

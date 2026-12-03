@@ -254,7 +254,8 @@ double memory_bound_bytes(std::size_t inflight_calls, double amplification, std:
 /// @p message_cap bytes amplified by `amplification`, would not fit `memory_budget_bytes`.
 void check_memory_budget(const Config& config, std::size_t message_cap);
 
-/// Whether @p host names a loopback address: `localhost`, 127.0.0.0/8 or `::1`.
+/// Whether @p host names a loopback address: `localhost`, an IPv4 address in 127.0.0.0/8, or
+/// `::1` with or without brackets. A host name other than `localhost` is not one.
 bool is_loopback_host(const std::string& host);
 
 }  // namespace junction

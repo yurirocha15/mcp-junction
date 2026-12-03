@@ -4,6 +4,8 @@
 
 #include <mcp/auth/client_authentication.hpp>
 
+#include <boost/asio/ip/address.hpp>
+
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -653,7 +655,16 @@ UpstreamConfig parse_upstream(const std::string& source, const std::string& id,
 }  // namespace
 
 bool is_loopback_host(const std::string& host) {
-    return host == "localhost" || host == "::1" || host == "[::1]" || host.rfind("127.", 0) == 0;
+    if (host == "localhost") {
+        return true;
+    }
+    std::string_view address = host;
+    if (address.size() > 2 && address.front() == '[' && address.back() == ']') {
+        address = address.substr(1, address.size() - 2);
+    }
+    boost::system::error_code error;
+    const auto parsed = boost::asio::ip::make_address(std::string(address), error);
+    return !error && parsed.is_loopback();
 }
 
 double memory_bound_bytes(std::size_t inflight_calls, double amplification, std::size_t message_cap) {
