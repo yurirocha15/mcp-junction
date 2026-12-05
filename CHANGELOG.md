@@ -6,6 +6,10 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Added
+
+- The Helm chart serves HTTPS from the pod, with a certificate from a Secret or from cert-manager, and routes clients through a Gateway API HTTPRoute.
+
 ## [0.1.0] - 2026-12-05
 
 ### Added

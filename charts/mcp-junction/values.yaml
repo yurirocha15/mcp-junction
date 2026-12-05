@@ -47,6 +47,27 @@ secretMounts: []
 #    secretName: junction-tls
 #    mountPath: /etc/mcp-junction/tls
 
+# HTTPS from the pod. The gateway serves the certificate and key (tls.crt and tls.key) of a Secret
+# of type kubernetes.io/tls: the one cert-manager issues when certManager.enabled, else
+# secretName. The chart points config.listen.tls at them and keeps its other keys, such as
+# client_ca_files and min_version. With config.auth set, the gateway then needs no
+# listen.insecure_bind. It reads the certificate at start: a renewed one takes effect when the
+# pod restarts (see the chart's README).
+tls:
+  enabled: false
+  # Defaults to <fullname>-tls when certManager.enabled.
+  secretName: ""
+  certManager:
+    enabled: false
+    issuerRef:
+      name: ""
+      kind: Issuer
+      group: cert-manager.io
+    # Defaults to the service's names in the cluster.
+    dnsNames: []
+    duration: ""
+    renewBefore: ""
+
 # A change to `config` restarts the pods. With false, the gateway keeps running and applies the
 # new file on SIGHUP once the kubelet has updated it (see the chart's README).
 rollOnConfigChange: true
@@ -75,6 +96,34 @@ ingress:
           pathType: Prefix
   tls: []
 
+# A Gateway API HTTPRoute to the MCP port, attached to an existing Gateway, such as one of Istio,
+# Envoy Gateway or Cilium. The Gateway terminates HTTPS for clients; with tls.enabled, a
+# BackendTLSPolicy makes it connect to the pod over HTTPS too.
+httpRoute:
+  enabled: false
+  annotations: {}
+  labels: {}
+  parentRefs: []
+  #  - name: public
+  #    namespace: gateways
+  #    sectionName: https
+  hostnames: []
+  matches:
+    - path:
+        type: PathPrefix
+        value: /
+  # Calls hold their request open while they run, and clients hold streams open: keep a request
+  # timeout above limits.call_timeout_ms.
+  timeouts: {}
+  backendTLS:
+    # The authority that signed the pod's certificate, as references to ConfigMaps that hold it
+    # under ca.crt; Secrets where the Gateway's implementation reads them.
+    caCertificateRefs: []
+    # Or "System", for the authorities the Gateway trusts.
+    wellKnownCACertificates: ""
+    # The name the pod's certificate must hold. Defaults to <fullname>.<namespace>.svc.
+    hostname: ""
+
 serviceAccount:
   create: true
   name: ""
@@ -82,6 +131,9 @@ serviceAccount:
   # The gateway does not call the Kubernetes API.
   automountServiceAccountToken: false
 
+# Annotations of the Deployment, such as those of a controller that restarts it when a Secret
+# changes.
+deploymentAnnotations: {}
 podAnnotations: {}
 podLabels: {}
 

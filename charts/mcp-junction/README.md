@@ -47,8 +47,9 @@ describes every key. The chart sets `listen.host`, `listen.port` and `admin` its
 listens on all its addresses, and the probes and metrics use the admin endpoint on port 9090.
 
 The gateway refuses to listen on a non-loopback address without `listen.tls` and `auth`, unless
-`listen.insecure_bind` is `true`. The chart refuses such values too, and values with no server in
-`config.upstreams`, so `helm install` fails instead of a pod that never starts.
+`listen.insecure_bind` is `true`. `tls.enabled` sets `listen.tls` (see HTTPS). The chart refuses
+such values too, and values with no server in `config.upstreams`, so `helm install` fails instead
+of a pod that never starts.
 
 `config` is stored in a ConfigMap, so name secrets instead of writing them there:
 
@@ -63,6 +64,68 @@ by their path in a `secretMounts` entry.
 
 An `http://` server takes a bearer token or OAuth only when its host is a loopback address. A
 server in a sidecar (see `sidecars`) is reached on `127.0.0.1`, so it may take one.
+
+### HTTPS
+
+Clients reach the gateway over HTTPS where the ingress or Gateway terminates TLS, and, with
+`tls.enabled`, from the pod itself:
+
+```yaml
+tls:
+  enabled: true
+  certManager:
+    enabled: true
+    issuerRef:
+      name: internal-ca
+      kind: ClusterIssuer
+```
+
+The gateway then serves the certificate and key of a Secret of type `kubernetes.io/tls`: the one
+cert-manager issues for the service's names in the cluster when `tls.certManager.enabled`, or the
+one `tls.secretName` names. The chart points `config.listen.tls` at them and keeps its other keys,
+such as `client_ca_files` for client certificates and `min_version`. With `config.auth` set, the
+gateway needs no `listen.insecure_bind`. The admin endpoint, which the probes and metrics use,
+stays plain HTTP.
+
+The gateway reads its certificate at start, so a renewed certificate takes effect when the pod
+restarts. cert-manager renews a 90-day certificate 30 days before it expires; restart the pods
+within that time, for example with a controller that restarts a Deployment when its Secrets
+change. For [Reloader](https://github.com/stakater/Reloader):
+
+```yaml
+deploymentAnnotations:
+  secret.reloader.stakater.com/auto: "true"
+```
+
+### Gateway API
+
+`httpRoute.enabled` attaches an HTTPRoute to an existing Gateway, such as one of Istio, Envoy
+Gateway or Cilium, which terminates HTTPS for clients with its listener's certificate:
+
+```yaml
+httpRoute:
+  enabled: true
+  parentRefs:
+    - name: public
+      namespace: gateways
+      sectionName: https
+  hostnames: [mcp.example.com]
+  timeouts:
+    request: 300s
+  backendTLS:
+    caCertificateRefs:
+      - group: ""
+        kind: ConfigMap
+        name: internal-ca
+```
+
+With `tls.enabled`, the chart also creates a BackendTLSPolicy, so that the Gateway connects to the
+pod over HTTPS and checks its certificate: against the authority in `ca.crt` of the ConfigMaps
+that `httpRoute.backendTLS.caCertificateRefs` names, in the release's namespace, or against the
+authorities the Gateway trusts with `wellKnownCACertificates: System`. The certificate must hold
+`httpRoute.backendTLS.hostname`, by default `<fullname>.<namespace>.svc`, which the cert-manager
+certificate holds. Keep `timeouts.request` above `limits.call_timeout_ms`: a call holds its request
+open while it runs.
 
 ### Servers the gateway launches
 
@@ -101,7 +164,8 @@ gateway.
 
 Clients hold streams open, for server notifications and long calls. Raise the ingress
 controller's read timeout above `limits.call_timeout_ms`, and turn off its response buffering,
-so that streamed answers reach clients as they are sent.
+so that streamed answers reach clients as they are sent. With `tls.enabled`, tell the controller,
+through its own annotation in `ingress.annotations`, to connect to the pod over HTTPS.
 
 ## Values
 
@@ -119,6 +183,11 @@ so that streamed answers reach clients as they are sent.
 | `secretMounts` | `[]` | Secrets mounted as files: `{name, secretName, mountPath}`. |
 | `sidecars` | `[]` | Containers that start before the gateway and stop after it, such as MCP servers. |
 | `rollOnConfigChange` | `true` | Restart the pods when `config` changes. |
+| `tls.enabled` | `false` | Serve HTTPS from the pod. See HTTPS. |
+| `tls.secretName` | `""` | A Secret of type `kubernetes.io/tls`; `<fullname>-tls` with cert-manager. |
+| `tls.certManager.enabled` | `false` | Create a cert-manager Certificate for the service's names. |
+| `tls.certManager.issuerRef` | `{name: "", kind: Issuer, group: cert-manager.io}` | The issuer that signs it. |
+| `tls.certManager.dnsNames`, `duration`, `renewBefore` | the service's names, cert-manager's defaults | |
 | `containerPorts.mcp`, `containerPorts.admin` | `8080`, `9090` | The gateway's ports in the pod. |
 | `service.type` | `ClusterIP` | |
 | `service.port`, `service.adminPort` | `8080`, `9090` | The service's ports. |
@@ -126,10 +195,13 @@ so that streamed answers reach clients as they are sent.
 | `service.sessionAffinityConfig`, `service.annotations` | `{}` | |
 | `ingress.enabled` | `false` | Create an Ingress to the MCP port. |
 | `ingress.className`, `ingress.annotations`, `ingress.hosts`, `ingress.tls` | | The Ingress. |
+| `httpRoute.enabled` | `false` | Create a Gateway API HTTPRoute to the MCP port. See Gateway API. |
+| `httpRoute.parentRefs`, `hostnames`, `matches`, `timeouts`, `annotations`, `labels` | `matches` is the path prefix `/` | The HTTPRoute. |
+| `httpRoute.backendTLS.caCertificateRefs`, `wellKnownCACertificates`, `hostname` | | The BackendTLSPolicy, with `tls.enabled`. |
 | `serviceAccount.create` | `true` | |
 | `serviceAccount.name`, `serviceAccount.annotations` | | |
 | `serviceAccount.automountServiceAccountToken` | `false` | The gateway does not call the Kubernetes API. |
-| `podAnnotations`, `podLabels` | `{}` | |
+| `deploymentAnnotations`, `podAnnotations`, `podLabels` | `{}` | |
 | `podSecurityContext` | non-root uid and gid 10001, fsGroup 10001, RuntimeDefault seccomp | |
 | `securityContext` | no privilege escalation, read-only root file system, no capabilities | |
 | `resources` | requests of 100m CPU and 64Mi memory | Set a memory limit above what `limits.memory_budget_bytes` lets calls in progress take. |

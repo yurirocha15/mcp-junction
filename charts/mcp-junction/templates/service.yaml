@@ -22,6 +22,9 @@ spec:
       port: {{ .Values.service.port }}
       targetPort: mcp
       protocol: TCP
+      {{- if .Values.tls.enabled }}
+      appProtocol: https
+      {{- end }}
     - name: admin
       port: {{ .Values.service.adminPort }}
       targetPort: admin

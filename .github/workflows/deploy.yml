@@ -41,6 +41,9 @@ concurrency:
 
 env:
   HELM_VERSION: v4.3.2
+  GATEWAY_API_VERSION: v1.7.0
+  CERT_MANAGER_VERSION: v1.21.3
+  ISTIO_VERSION: 1.32.1
 
 jobs:
   chart:
@@ -61,11 +64,30 @@ jobs:
           --set ingress.enabled=true --set autoscaling.enabled=true
           --set podDisruptionBudget.enabled=true --set metrics.serviceMonitor.enabled=true
           --set replicaCount=2 > /dev/null
+      - name: Render HTTPS from the pod and a Gateway API route
+        run: >
+          helm template t charts/mcp-junction -f charts/mcp-junction/ci/kind-values.yaml
+          --set tls.enabled=true --set tls.certManager.enabled=true
+          --set tls.certManager.issuerRef.name=ca --set httpRoute.enabled=true
+          --set httpRoute.parentRefs[0].name=public
+          --set httpRoute.backendTLS.wellKnownCACertificates=System > /dev/null
       - name: Check that the chart refuses a configuration the gateway would refuse
         run: |
           for values in "config.upstreams.u00.url=http://u/mcp" "config.listen.insecure_bind=true"; do
             if helm template t charts/mcp-junction --set "$values" > /dev/null; then
               echo "the chart rendered with only $values set" >&2
+              exit 1
+            fi
+          done
+          # HTTPS with no certificate, a route with no Gateway, and HTTPS to the pod that the
+          # Gateway could not check.
+          for values in "tls.enabled=true" \
+              "tls.enabled=true,tls.certManager.enabled=true" \
+              "httpRoute.enabled=true" \
+              "tls.enabled=true,tls.secretName=s,httpRoute.enabled=true,httpRoute.parentRefs[0].name=g"; do
+            if helm template t charts/mcp-junction -f charts/mcp-junction/ci/kind-values.yaml \
+                --set "$values" > /dev/null 2>&1; then
+              echo "the chart rendered with $values" >&2
               exit 1
             fi
           done
@@ -130,3 +152,9 @@ jobs:
         run: >
           .github/kind/test_chart.sh
           kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+      - name: Serve HTTPS through an Istio Gateway in Kubernetes 1.37
+        if: matrix.arch == 'amd64'
+        run: >
+          .github/kind/test_https.sh
+          kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+          "$GATEWAY_API_VERSION" "$CERT_MANAGER_VERSION" "$ISTIO_VERSION"

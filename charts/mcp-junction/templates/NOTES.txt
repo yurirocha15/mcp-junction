@@ -4,7 +4,7 @@ From your machine:
 
   kubectl --namespace {{ .Release.Namespace }} port-forward service/{{ include "mcp-junction.fullname" . }} 8080:{{ .Values.service.port }}
 
-then connect a client to http://127.0.0.1:8080/mcp.
+then connect a client to {{ if .Values.tls.enabled }}https{{ else }}http{{ end }}://127.0.0.1:8080/mcp.
 
 Readiness and the state of each server:
 

@@ -57,6 +57,12 @@ when the gateway would refuse it for its address or for naming no server.
 {{- fail "config.upstreams: name at least one MCP server for the gateway to serve" }}
 {{- end }}
 {{- $listen := default dict $config.listen }}
+{{- if .Values.tls.enabled }}
+{{- $tls := default dict $listen.tls }}
+{{- $_ := set $tls "certificate_file" "/etc/mcp-junction/tls/tls.crt" }}
+{{- $_ := set $tls "key_file" "/etc/mcp-junction/tls/tls.key" }}
+{{- $_ := set $listen "tls" $tls }}
+{{- end }}
 {{- if not (or $listen.insecure_bind (and $listen.tls $config.auth)) }}
 {{- fail "config.listen: the pod listens on all its addresses, which the gateway allows with config.listen.tls and config.auth set, or with config.listen.insecure_bind: true (for example behind an ingress that terminates TLS, with config.auth set)" }}
 {{- end }}
@@ -66,4 +72,24 @@ when the gateway would refuse it for its address or for naming no server.
 {{- $admin := dict "enabled" true "host" "0.0.0.0" "port" (int .Values.containerPorts.admin) "insecure_bind" true }}
 {{- $_ := set $config "admin" $admin }}
 {{- toPrettyJson $config }}
+{{- end }}
+
+{{/*
+The Secret of the pod's certificate. Fails when tls.enabled names none.
+*/}}
+{{- define "mcp-junction.tlsSecretName" -}}
+{{- if .Values.tls.secretName }}
+{{- .Values.tls.secretName }}
+{{- else if .Values.tls.certManager.enabled }}
+{{- printf "%s-tls" (include "mcp-junction.fullname" .) }}
+{{- else }}
+{{- fail "tls: set tls.secretName to a Secret of type kubernetes.io/tls, or tls.certManager.enabled with tls.certManager.issuerRef" }}
+{{- end }}
+{{- end }}
+
+{{/*
+The name of the service in the cluster, which the pod's certificate holds.
+*/}}
+{{- define "mcp-junction.serviceHost" -}}
+{{- printf "%s.%s.svc" (include "mcp-junction.fullname" .) .Release.Namespace }}
 {{- end }}

@@ -1,0 +1,35 @@
+{{- if and .Values.tls.enabled .Values.tls.certManager.enabled }}
+{{- if not .Values.tls.certManager.issuerRef.name }}
+{{- fail "tls.certManager.issuerRef.name: name the cert-manager Issuer or ClusterIssuer that signs the pod's certificate" }}
+{{- end }}
+{{- $fullname := include "mcp-junction.fullname" . }}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $fullname }}
+  labels:
+    {{- include "mcp-junction.labels" . | nindent 4 }}
+spec:
+  secretName: {{ include "mcp-junction.tlsSecretName" . }}
+  dnsNames:
+    {{- if .Values.tls.certManager.dnsNames }}
+    {{- toYaml .Values.tls.certManager.dnsNames | nindent 4 }}
+    {{- else }}
+    - {{ $fullname }}
+    - {{ $fullname }}.{{ .Release.Namespace }}
+    - {{ include "mcp-junction.serviceHost" . }}
+    - {{ include "mcp-junction.serviceHost" . }}.cluster.local
+    {{- end }}
+  issuerRef:
+    {{- toYaml .Values.tls.certManager.issuerRef | nindent 4 }}
+  {{- with .Values.tls.certManager.duration }}
+  duration: {{ . }}
+  {{- end }}
+  {{- with .Values.tls.certManager.renewBefore }}
+  renewBefore: {{ . }}
+  {{- end }}
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+{{- end }}

@@ -59,11 +59,14 @@ directory, such as a tmpfs at `/tmp` and `"env": {"HOME": "/tmp"}`.
 
 The Helm chart in [`charts/mcp-junction`](../charts/mcp-junction) deploys the gateway with probes
 on its admin endpoint, a read-only root file system, its configuration in a ConfigMap and its
-secrets from Secrets. Each release publishes it as an OCI chart:
+secrets from Secrets. It can serve HTTPS from the pod, with a certificate from a Secret or from
+cert-manager, and route clients through an Ingress or a Gateway API HTTPRoute. Each release
+publishes it as an OCI chart:
 
 ```sh
 helm install junction oci://ghcr.io/yurirocha15/charts/mcp-junction --version 0.1.0 -f values.yaml
 ```
 
 The [chart's README](../charts/mcp-junction/README.md) describes its values, how to pass secrets,
-servers in sidecars, configuration changes, replicas and session affinity, and stopping.
+HTTPS, Gateway API routes, servers in sidecars, configuration changes, replicas and session
+affinity, and stopping.

@@ -4,6 +4,10 @@ metadata:
   name: {{ include "mcp-junction.fullname" . }}
   labels:
     {{- include "mcp-junction.labels" . | nindent 4 }}
+  {{- with .Values.deploymentAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 spec:
   {{- if not .Values.autoscaling.enabled }}
   replicas: {{ .Values.replicaCount }}
@@ -95,6 +99,11 @@ spec:
               readOnly: true
             - name: tmp
               mountPath: /tmp
+            {{- if .Values.tls.enabled }}
+            - name: tls
+              mountPath: /etc/mcp-junction/tls
+              readOnly: true
+            {{- end }}
             {{- range .Values.secretMounts }}
             - name: secret-{{ .name }}
               mountPath: {{ .mountPath }}
@@ -113,6 +122,12 @@ spec:
             {{- with .Values.tmpVolume.sizeLimit }}
             sizeLimit: {{ . }}
             {{- end }}
+        {{- if .Values.tls.enabled }}
+        - name: tls
+          secret:
+            secretName: {{ include "mcp-junction.tlsSecretName" . }}
+            defaultMode: 0440
+        {{- end }}
         {{- range .Values.secretMounts }}
         - name: secret-{{ .name }}
           secret:
