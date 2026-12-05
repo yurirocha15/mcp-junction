@@ -6,6 +6,8 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-05
+
 ### Added
 
 - A gateway that serves the tools, prompts and resources of several MCP servers, launched or reached over HTTP, on one Streamable HTTP endpoint.
