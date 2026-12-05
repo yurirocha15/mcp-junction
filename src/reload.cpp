@@ -25,7 +25,17 @@ ConfigChanges compare_configs(const Config& running, const Config& next) {
     note(restart, running.insecure_bind != next.insecure_bind, "listen.insecure_bind");
     note(restart, running.allowed_origins != next.allowed_origins, "listen.allowed_origins");
     note(restart, running.allowed_hosts != next.allowed_hosts, "listen.allowed_hosts");
-    note(restart, running.listen_tls != next.listen_tls, "listen.tls");
+    if (running.listen_tls && next.listen_tls) {
+        // The listener takes a new certificate, key, client authorities and minimum version for
+        // the connections it accepts next; it switches between TLS and plain TCP only at start.
+        auto same_interval = *next.listen_tls;
+        same_interval.check_interval = running.listen_tls->check_interval;
+        note(live, *running.listen_tls != same_interval, "listen.tls");
+        note(restart, running.listen_tls->check_interval != next.listen_tls->check_interval,
+             "listen.tls.check_interval_ms");
+    } else {
+        note(restart, running.listen_tls.has_value() != next.listen_tls.has_value(), "listen.tls");
+    }
 
     note(restart, running.admin_enabled != next.admin_enabled, "admin.enabled");
     note(restart, running.admin_host != next.admin_host, "admin.host");

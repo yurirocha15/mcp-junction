@@ -449,6 +449,7 @@ TEST(TlsAndAuthConfig, KeysAreCheckedAndSecretsKept) {
     EXPECT_EQ(config.listen_tls->client_ca_files,
               (std::vector<std::filesystem::path>{"/etc/junction/clients.pem"}));
     EXPECT_TRUE(config.listen_tls->tls13_only);
+    EXPECT_EQ(config.listen_tls->check_interval, std::chrono::seconds(60));
     ASSERT_EQ(config.client_tokens.size(), 1U);
     EXPECT_EQ(config.client_tokens[0].principal, "alice");
     EXPECT_NE(std::find(config.secrets.begin(), config.secrets.end(), "env-token-0123456789"),
@@ -473,6 +474,9 @@ TEST(TlsAndAuthConfig, KeysAreCheckedAndSecretsKept) {
     no_key["listen"]["tls"]["key_file"] = "key.pem";
     no_key["listen"]["tls"]["min_version"] = "1.1";
     EXPECT_EQ(refused_key(no_key), "listen.tls.min_version");
+    no_key["listen"]["tls"]["min_version"] = "1.3";
+    no_key["listen"]["tls"]["check_interval_ms"] = -1;
+    EXPECT_EQ(refused_key(no_key), "listen.tls.check_interval_ms");
 }
 
 TEST(BindPolicy, NonLoopbackIsAllowedWithTlsAndTokensTogether) {
@@ -596,6 +600,37 @@ TEST(ConfigReload, ComparesKeyByKey) {
     EXPECT_EQ(
         restart_of([](nlohmann::json& d) { d["upstreams"]["more"] = {{"command", {"server-more"}}}; }),
         Keys{"upstreams.more"});
+}
+
+TEST(ConfigReload, ListenTlsChangesApplyWhileTlsStaysOn) {
+    nlohmann::json base = one_upstream();
+    base["listen"] = {{"tls", {{"certificate_file", "cert.pem"}, {"key_file", "key.pem"}}}};
+    const Config running = parse_config(base, "a.json", fake_env({}));
+    const auto changes_of = [&](const std::function<void(nlohmann::json&)>& edit) {
+        auto document = base;
+        edit(document);
+        return compare_configs(running, parse_config(document, "a.json", fake_env({})));
+    };
+    using Keys = std::vector<std::string>;
+
+    const auto renewed = changes_of([](nlohmann::json& d) {
+        d["listen"]["tls"]["certificate_file"] = "renewed.pem";
+        d["listen"]["tls"]["client_ca_files"] = {"clients.pem"};
+        d["listen"]["tls"]["min_version"] = "1.3";
+    });
+    EXPECT_EQ(renewed.live, Keys{"listen.tls"});
+    EXPECT_TRUE(renewed.restart.empty());
+
+    const auto interval =
+        changes_of([](nlohmann::json& d) { d["listen"]["tls"]["check_interval_ms"] = 1000; });
+    EXPECT_TRUE(interval.live.empty());
+    EXPECT_EQ(interval.restart, Keys{"listen.tls.check_interval_ms"});
+
+    // TLS turns on or off only at start.
+    EXPECT_EQ(changes_of([](nlohmann::json& d) { d["listen"].erase("tls"); }).restart,
+              Keys{"listen.tls"});
+    const Config plain = parse_config(one_upstream(), "a.json", fake_env({}));
+    EXPECT_EQ(compare_configs(plain, running).restart, Keys{"listen.tls"});
 }
 
 TEST(ClientOAuthConfig, DefaultsAndRefusals) {

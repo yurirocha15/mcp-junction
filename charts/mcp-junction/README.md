@@ -87,15 +87,10 @@ such as `client_ca_files` for client certificates and `min_version`. With `confi
 gateway needs no `listen.insecure_bind`. The admin endpoint, which the probes and metrics use,
 stays plain HTTP.
 
-The gateway reads its certificate at start, so a renewed certificate takes effect when the pod
-restarts. cert-manager renews a 90-day certificate 30 days before it expires; restart the pods
-within that time, for example with a controller that restarts a Deployment when its Secrets
-change. For [Reloader](https://github.com/stakater/Reloader):
-
-```yaml
-deploymentAnnotations:
-  secret.reloader.stakater.com/auto: "true"
-```
+A renewed certificate needs no restart. Once the kubelet has updated the mounted Secret, which can
+take a minute or more after cert-manager renews it, the gateway sees the changed files within
+`config.listen.tls.check_interval_ms` (a minute by default) and serves the new certificate to the
+connections it accepts from then on.
 
 ### Gateway API
 
@@ -140,8 +135,8 @@ resources.
 A change to `config` restarts the pods, through a checksum annotation. With
 `rollOnConfigChange: false` the pods keep running: once the kubelet has updated the mounted file,
 which can take a minute or more, `kubectl exec deploy/junction -- kill -HUP 1` makes the gateway
-read it again. It applies the log level, client tokens, in-flight limits and call timeout, and
-refuses a file that changes anything else.
+read it again. It applies the log level, client tokens, in-flight limits, call timeout and
+`listen.tls` settings, and refuses a file that changes anything else.
 
 ### Replicas
 

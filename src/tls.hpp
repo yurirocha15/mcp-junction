@@ -4,9 +4,26 @@
 
 #include <mcp/transport/tls.hpp>
 
+#include <cstdint>
 #include <memory>
+#include <vector>
 
 namespace junction {
+
+/// What tells that a file changed without reading it: its device, inode, size and the time it
+/// was last written; all zero for a file that cannot be read.
+struct FileStamp {
+    std::uint64_t device = 0;
+    std::uint64_t inode = 0;
+    std::int64_t size = 0;
+    std::int64_t written = 0;
+
+    bool operator==(const FileStamp&) const = default;
+};
+
+/// The stamps of the certificate, key and client authority files of @p tls. Symbolic links are
+/// followed, so a Kubernetes Secret volume swapping its data directory changes them.
+std::vector<FileStamp> stamp_listen_tls(const ListenTls& tls);
 
 /// The TLS context of the client endpoint. Throws ConfigError naming `listen.tls` when a file
 /// cannot be read or the certificate and key do not match.

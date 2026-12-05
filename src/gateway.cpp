@@ -29,6 +29,7 @@
 #include <boost/asio/post.hpp>
 #include <boost/asio/redirect_error.hpp>
 #include <boost/asio/signal_set.hpp>
+#include <boost/asio/strand.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
 
@@ -169,6 +170,8 @@ Gateway::Gateway(Config config, std::shared_ptr<Logger> logger, EnvLookup env)
       logger_(std::move(logger)),
       env_(std::move(env)),
       metrics_(std::make_unique<Metrics>(upstream_ids(config_))),
+      listen_tls_stamps_(config_.listen_tls ? stamp_listen_tls(*config_.listen_tls)
+                                            : std::vector<FileStamp>{}),
       listen_tls_(make_listen_tls(config_)),
       tokens_(config_.client_tokens.empty()
                   ? nullptr
@@ -227,8 +230,18 @@ void Gateway::run() {
         if (!config_.allowed_hosts.empty()) {
             manager.set_allowed_hosts(config_.allowed_hosts);
         }
-        if (listen_tls_) {
-            manager.set_tls(listen_tls_);
+        {
+            std::scoped_lock reload_lock(reload_mutex_);
+            if (listen_tls_) {
+                manager.set_tls(listen_tls_);
+                std::scoped_lock lock(state_mutex_);
+                tls_listener_ = &manager;
+            }
+        }
+        if (config_.listen_tls && config_.listen_tls->check_interval.count() > 0) {
+            const boost::asio::any_io_executor strand =
+                boost::asio::make_strand(manager.get_executor().get());
+            boost::asio::co_spawn(strand, check_listen_tls(strand), boost::asio::detached);
         }
         if (config_.client_oauth) {
             const auto& oauth = *config_.client_oauth;
@@ -412,6 +425,22 @@ ReloadResult Gateway::reload(Config next) {
     } else if (!result.changes.restart.empty()) {
         result.error = "the file changes settings that take a restart";
     }
+    // The certificate files are read again on each reload, so that SIGHUP serves renewed ones.
+    std::shared_ptr<const mcp::TlsServerContext> tls;
+    std::vector<FileStamp> tls_stamps;
+    if (result.error.empty() && next.listen_tls) {
+        tls_stamps = stamp_listen_tls(*next.listen_tls);
+        try {
+            tls = make_listen_tls(next);
+        } catch (const ConfigError& error) {
+            result.error = error.what();
+            metrics_->tls_reloaded(false);
+            if (next.listen_tls == running_.listen_tls) {
+                // The running files were tried: check_listen_tls() waits for them to change.
+                listen_tls_stamps_ = std::move(tls_stamps);
+            }
+        }
+    }
     metrics_->config_reloaded(result.error.empty());
     if (!result.error.empty()) {
         nlohmann::json fields = {{"error", result.error}};
@@ -433,6 +462,10 @@ ReloadResult Gateway::reload(Config next) {
     }
     global_limit_.set_limit(next.max_inflight_calls);
     call_timeout_ms_.store(next.call_timeout.count(), std::memory_order_relaxed);
+    if (tls) {
+        use_listen_tls(std::move(tls), *next.listen_tls, std::move(tls_stamps));
+        metrics_->tls_reloaded(true);
+    }
     {
         std::scoped_lock lock(state_mutex_);
         for (const auto& upstream : upstreams_) {
@@ -488,6 +521,71 @@ void Gateway::cancel_hangup_wait() {
     std::scoped_lock lock(state_mutex_);
     if (auto signals = hangup_signals_.lock()) {
         signals->cancel();
+    }
+}
+
+mcp::Task<void> Gateway::check_listen_tls(boost::asio::any_io_executor strand) {
+    auto timer = std::make_shared<boost::asio::steady_timer>(strand);
+    {
+        // stop_tls_reloads() runs after draining_ is set, so a check set up after it ends here.
+        std::scoped_lock lock(state_mutex_);
+        if (draining_) {
+            co_return;
+        }
+        tls_check_timer_ = timer;
+    }
+    for (;;) {
+        timer->expires_after(config_.listen_tls->check_interval);
+        boost::system::error_code error;
+        co_await timer->async_wait(boost::asio::redirect_error(boost::asio::use_awaitable, error));
+        if (error || draining_) {
+            co_return;
+        }
+        std::scoped_lock reload_lock(reload_mutex_);
+        // A reload keeps TLS on, so running_ has listen.tls.
+        const auto& files = *running_.listen_tls;
+        auto stamps = stamp_listen_tls(files);
+        if (stamps == listen_tls_stamps_) {
+            continue;
+        }
+        try {
+            // Built before the call that takes the stamps, which the catch below records.
+            auto context = make_listen_tls(running_);
+            use_listen_tls(std::move(context), files, std::move(stamps));
+            metrics_->tls_reloaded(true);
+        } catch (const ConfigError& reason) {
+            // Such as a renewal written halfway: the files are tried again once they change.
+            listen_tls_stamps_ = std::move(stamps);
+            metrics_->tls_reloaded(false);
+            logger_->warn("tls_reload_refused", {{"error", reason.what()}});
+        }
+    }
+}
+
+void Gateway::use_listen_tls(std::shared_ptr<const mcp::TlsServerContext> context,
+                             const ListenTls& files, std::vector<FileStamp> stamps) {
+    listen_tls_ = context;
+    listen_tls_stamps_ = std::move(stamps);
+    {
+        std::scoped_lock lock(state_mutex_);
+        if (tls_listener_ != nullptr) {
+            try {
+                tls_listener_->set_tls(std::move(context));
+            } catch (const std::logic_error&) {
+                // The listener has closed: the gateway is stopping.
+            }
+        }
+    }
+    logger_->info("tls_reloaded", {{"certificate_file", files.certificate_file.string()}});
+}
+
+void Gateway::stop_tls_reloads() {
+    std::scoped_lock lock(state_mutex_);
+    tls_listener_ = nullptr;
+    if (auto timer = tls_check_timer_.lock()) {
+        // On the timer's strand, where check_listen_tls() runs: a wait it starts after this has
+        // seen draining_ set.
+        boost::asio::post(timer->get_executor(), [timer] { timer->cancel(); });
     }
 }
 
@@ -1164,7 +1262,9 @@ void Gateway::begin_drain() {
             timer->cancel();
         }
     }
-    if (draining_.exchange(true)) {
+    const bool draining = draining_.exchange(true);
+    stop_tls_reloads();
+    if (draining) {
         return;
     }
     logger_->info("gateway_draining", {{"drain_timeout_ms", config_.drain_timeout.count()}});
@@ -1181,6 +1281,7 @@ std::vector<std::shared_ptr<Upstream>> Gateway::close_services() {
         }
     }
     cancel_hangup_wait();
+    stop_tls_reloads();
     if (oauth_) {
         oauth_->stop();
     }

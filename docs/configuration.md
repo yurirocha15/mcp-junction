@@ -41,6 +41,7 @@ applies while it serves.
 | `key_file` | | PEM file of the certificate's private key. Required. |
 | `client_ca_files` | `[]` | PEM files of certificate authorities. When set, a client must show a certificate one of them signed. |
 | `min_version` | `"1.2"` | The lowest TLS version accepted: `"1.2"` or `"1.3"`. |
+| `check_interval_ms` | `60000` | How often the gateway checks the files for a change; once they have changed and load, it serves them to the connections it accepts from then on. `0` leaves reloading them to SIGHUP. |
 
 ## `auth`
 

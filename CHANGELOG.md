@@ -9,6 +9,7 @@ All notable changes to this project are documented in this file. The format foll
 ### Added
 
 - The Helm chart serves HTTPS from the pod, with a certificate from a Secret or from cert-manager, and routes clients through a Gateway API HTTPRoute.
+- The gateway serves a renewed `listen.tls` certificate without a restart: it reads the files again on SIGHUP and once they change.
 
 ## [0.1.0] - 2026-12-05
 

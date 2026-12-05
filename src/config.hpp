@@ -116,6 +116,8 @@ struct ListenTls {
     std::vector<std::filesystem::path> client_ca_files;
     /// Accept TLS 1.3 only, instead of 1.2 and 1.3.
     bool tls13_only = false;
+    /// How often the gateway checks the files for a change; zero leaves reloading them to SIGHUP.
+    std::chrono::milliseconds check_interval{60000};
 
     bool operator==(const ListenTls&) const = default;
 };

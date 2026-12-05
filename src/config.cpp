@@ -269,8 +269,9 @@ UpstreamTls parse_upstream_tls(const std::string& source, const Section& parent,
 }
 
 ListenTls parse_listen_tls(const std::string& source, const nlohmann::json& value) {
-    const Section section(source, value, "listen.tls",
-                          {"certificate_file", "key_file", "client_ca_files", "min_version"});
+    const Section section(
+        source, value, "listen.tls",
+        {"certificate_file", "key_file", "client_ca_files", "min_version", "check_interval_ms"});
     std::string certificate;
     std::string key;
     section.read("certificate_file", certificate);
@@ -291,6 +292,7 @@ ListenTls parse_listen_tls(const std::string& source, const nlohmann::json& valu
         throw ConfigError(source, section.key("min_version"), "must be \"1.2\" or \"1.3\"");
     }
     tls.tls13_only = min_version == "1.3";
+    section.read_ms("check_interval_ms", tls.check_interval, 0, g_MAX_MS);
     return tls;
 }
 

@@ -1,7 +1,10 @@
 #include "tls.hpp"
 
+#include <sys/stat.h>
+
 #include <exception>
 #include <string>
+#include <system_error>
 
 namespace junction {
 
@@ -24,7 +27,27 @@ std::shared_ptr<const mcp::TlsClientContext> make_client_context(const UpstreamT
     }
 }
 
+FileStamp stamp_file(const std::filesystem::path& path) {
+    struct stat status{};
+    std::error_code error;
+    const auto written = std::filesystem::last_write_time(path, error);
+    if (error || ::stat(path.c_str(), &status) != 0) {
+        return {};
+    }
+    return {static_cast<std::uint64_t>(status.st_dev), static_cast<std::uint64_t>(status.st_ino),
+            static_cast<std::int64_t>(status.st_size),
+            static_cast<std::int64_t>(written.time_since_epoch().count())};
+}
+
 }  // namespace
+
+std::vector<FileStamp> stamp_listen_tls(const ListenTls& tls) {
+    std::vector<FileStamp> stamps{stamp_file(tls.certificate_file), stamp_file(tls.key_file)};
+    for (const auto& file : tls.client_ca_files) {
+        stamps.push_back(stamp_file(file));
+    }
+    return stamps;
+}
 
 std::shared_ptr<const mcp::TlsServerContext> make_listen_tls(const Config& config) {
     if (!config.listen_tls) {

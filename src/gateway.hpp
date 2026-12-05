@@ -4,6 +4,7 @@
 #include "config.hpp"
 #include "metrics.hpp"
 #include "reload.hpp"
+#include "tls.hpp"
 
 #include <mcp/client/cancellation_token.hpp>
 #include <mcp/core/async.hpp>
@@ -31,6 +32,10 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+namespace mcp {
+class StreamableHttpSessionManager;
+}  // namespace mcp
 
 namespace junction {
 
@@ -139,6 +144,16 @@ class Gateway {
     /// Reloads config_file_ on each SIGHUP until shutdown() or close_now() cancels the wait.
     mcp::Task<void> reload_on_hangup(mcp::Executor executor);
     void cancel_hangup_wait();
+    /// Checks the listen.tls files every check interval, on @p strand, and serves them once they
+    /// have changed and load; ends when stop_tls_reloads() cancels its wait.
+    mcp::Task<void> check_listen_tls(boost::asio::any_io_executor strand);
+    /// Serves @p context, which @p files built when they had @p stamps, to the connections
+    /// accepted from now on. The caller holds reload_mutex_.
+    void use_listen_tls(std::shared_ptr<const mcp::TlsServerContext> context, const ListenTls& files,
+                        std::vector<FileStamp> stamps);
+    /// Ends check_listen_tls() and lets reload() no longer reach the listener. Call it after
+    /// setting draining_.
+    void stop_tls_reloads();
     [[nodiscard]] std::shared_ptr<const TokenTable> tokens() const;
 
     /// Sends @p method to the route's upstream. A call made for a client request passes that
@@ -195,6 +210,10 @@ class Gateway {
     std::shared_ptr<Logger> logger_;
     EnvLookup env_;
     std::unique_ptr<Metrics> metrics_;
+    /// The stamps of the files of running_.listen_tls when listen_tls_ was built from them, or
+    /// when they were last tried; guarded by reload_mutex_.
+    std::vector<FileStamp> listen_tls_stamps_;
+    /// The client endpoint's TLS context; guarded by reload_mutex_.
     std::shared_ptr<const mcp::TlsServerContext> listen_tls_;
     /// The client tokens; null when clients are not authenticated. Guarded by tokens_mutex_.
     std::shared_ptr<const TokenTable> tokens_;
@@ -210,6 +229,11 @@ class Gateway {
     Config running_;
     /// The SIGHUP wait of reload_on_hangup(), which owns it; guarded by state_mutex_.
     std::weak_ptr<boost::asio::signal_set> hangup_signals_;
+    /// The wait of check_listen_tls(), which owns it; guarded by state_mutex_.
+    std::weak_ptr<boost::asio::steady_timer> tls_check_timer_;
+    /// The listener while it serves TLS and the gateway does not drain, for set_tls(); guarded
+    /// by state_mutex_.
+    mcp::StreamableHttpSessionManager* tls_listener_ = nullptr;
     std::vector<std::shared_ptr<Upstream>> upstreams_;
     /// Upstreams whose catalog is registered.
     std::vector<bool> registered_;

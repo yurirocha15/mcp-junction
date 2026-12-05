@@ -121,6 +121,7 @@ The endpoint answers `GET` and `HEAD` only.
 | `junction_rejected_calls_total` | `reason` | Calls the gateway refused or failed itself: `busy`, `too_large`, `shutting_down`. |
 | `junction_auth_failures_total` | | Client requests refused because their bearer token is not accepted. |
 | `junction_config_reloads_total` | `result` | Configuration files read on SIGHUP, by whether the gateway `applied` or `refused` them. |
+| `junction_tls_reloads_total` | `result` | Loads of the `listen.tls` files after start, on SIGHUP or once they changed, by whether the gateway `applied` or `refused` them. |
 | `junction_oauth_key_fetches_total` | `result` | Fetches of the `auth.oauth` issuer's keys, `done` or `failed`. |
 
 ## Logs
@@ -146,10 +147,18 @@ applies these keys at once: `log_level`, `auth.tokens`, `limits.max_inflight_cal
 in progress keep the limits and the timeout they started with. A token taken out of `auth.tokens`
 is refused from the next request on, on connections and sessions opened with it too.
 
+The gateway also reads the files of `listen.tls` again, and applies its keys other than
+`check_interval_ms`, so a renewed certificate needs no restart. Between reloads it checks the files
+every `listen.tls.check_interval_ms` and loads them once they have changed. The new certificate,
+key, client authorities and minimum version serve the connections the gateway accepts from then
+on; open connections keep theirs. Each load logs `tls_reloaded`. Files that do not load, such as a
+new certificate written before its key, change nothing: a reload with them is refused whole, and
+the check logs `tls_reload_refused` and tries them again once they change.
+
 A file that fails a check, or that changes any other key, is refused whole: the gateway keeps the
 configuration it has and logs `config_reload_refused` with the error and, for keys that take a
-restart, `restart_required`. Turning client authentication on or off, and adding, removing or
-changing a server other than in its `max_inflight`, take a restart. An applied file logs
+restart, `restart_required`. Turning client authentication or TLS on or off, and adding, removing
+or changing a server other than in its `max_inflight`, take a restart. An applied file logs
 `config_reloaded` with the keys it changed. In a container, `docker kill --signal HUP <container>`
 sends the signal.
 

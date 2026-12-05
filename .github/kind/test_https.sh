@@ -2,7 +2,9 @@
 # Installs the chart with HTTPS from the pod and a Gateway API route in a kind cluster of node image
 # NODE_IMAGE, behind an Istio Gateway, and checks it end to end: a client that trusts only the
 # cluster's own authority calls the gateway in both protocol eras through the Gateway, which
-# terminates HTTPS and connects to the pod over HTTPS.
+# terminates HTTPS and connects to the pod over HTTPS. Then cert-manager renews the pod's
+# certificate, and the pod serves the new one to the connections it accepts next, without a
+# restart.
 #
 #   .github/kind/test_https.sh NODE_IMAGE GATEWAY_API_VERSION CERT_MANAGER_VERSION ISTIO_VERSION
 #
@@ -14,15 +16,15 @@ cert_manager="$3"
 istio="$4"
 cluster=junction-https
 scratch="$(mktemp -d "${RUNNER_TEMP:-$PWD}/junction-https.XXXXXX")"
-forward=""
+forwards=()
 
 cleanup() {
     local status=$?
-    if [ -n "$forward" ]; then
+    for forward in "${forwards[@]}"; do
         kill "$forward" 2>/dev/null || true
-        if [ "$status" -ne 0 ]; then
-            cat "$scratch/port-forward.log" >&2
-        fi
+    done
+    if [ "$status" -ne 0 ]; then
+        cat "$scratch"/*-forward.log >&2 2>/dev/null || true
     fi
     rm -rf "$scratch"
     kind delete cluster --name "$cluster"
@@ -132,6 +134,9 @@ image:
   tag: ci
   pullPolicy: Never
 config:
+  listen:
+    tls:
+      check_interval_ms: 1000
   auth:
     tokens:
       - principal: https-client
@@ -175,30 +180,35 @@ kubectl -n apps get secret t-mcp-junction-tls >/dev/null
 kubectl -n gateways wait gateway/public --for condition=Programmed --timeout 180s
 kubectl -n apps wait httproute/t-mcp-junction --for jsonpath='{.status.parents[0].conditions[?(@.type=="Accepted")].status}'=True --timeout 120s
 
-# kubectl logs each connection a client closes first; the log is shown when the test fails.
-kubectl -n gateways port-forward service/public-istio 18443:443 >"$scratch/port-forward.log" 2>&1 &
-forward=$!
-for _ in $(seq 1 50); do
-    if (exec 3<>/dev/tcp/127.0.0.1/18443) 2>/dev/null; then
-        break
-    fi
-    sleep 0.2
-done
-
-# The route may take a moment to reach the Gateway's proxy: retry the first calls briefly.
-for era in modern legacy; do
-    for attempt in $(seq 1 30); do
-        if SSL_CERT_FILE="$scratch/ca.crt" python3 bench/verify_gateway.py --cell junction \
-            --era "$era" --workload echo --url https://localhost:18443/mcp \
-            --token ci-token-over-https; then
+# kubectl logs each connection a client closes first; the logs are shown when the test fails.
+kubectl -n gateways port-forward service/public-istio 18443:443 >"$scratch/gateway-forward.log" 2>&1 &
+forwards+=($!)
+kubectl -n apps port-forward service/t-mcp-junction 18444:8080 >"$scratch/pod-forward.log" 2>&1 &
+forwards+=($!)
+for port in 18443 18444; do
+    for _ in $(seq 1 50); do
+        if (exec 3<>/dev/tcp/127.0.0.1/"$port") 2>/dev/null; then
             break
         fi
-        if [ "$attempt" -eq 30 ]; then
-            exit 1
+        sleep 0.2
+    done
+done
+
+# Calls through the Gateway in the protocol era $1. The route may take a moment to reach the
+# Gateway's proxy: the first calls are retried briefly.
+call_through_gateway() {
+    for _ in $(seq 1 30); do
+        if SSL_CERT_FILE="$scratch/ca.crt" python3 bench/verify_gateway.py --cell junction \
+            --era "$1" --workload echo --url https://localhost:18443/mcp \
+            --token ci-token-over-https; then
+            return 0
         fi
         sleep 2
     done
-done
+    return 1
+}
+call_through_gateway modern
+call_through_gateway legacy
 
 # The pod itself serves HTTPS only: it accepts a connection on its MCP port and gives a plain HTTP
 # request no HTTP response.
@@ -210,4 +220,46 @@ if [ "$reply" = "HTTP/" ]; then
     echo "the pod answered plain HTTP" >&2
     exit 1
 fi
-echo "HTTPS works through the Gateway on $node_image"
+
+# The serial number of the certificate the pod serves to a new connection.
+serial() {
+    python3 -I -c '
+import socket
+import ssl
+import sys
+
+context = ssl.create_default_context(cafile=sys.argv[1])
+with socket.create_connection(("127.0.0.1", 18444), timeout=10) as raw:
+    with context.wrap_socket(raw, server_hostname="t-mcp-junction.apps.svc") as tls:
+        print(tls.getpeercert()["serialNumber"])
+' "$scratch/ca.crt"
+}
+restarts() {
+    kubectl -n apps get pod "$pod" \
+        -o jsonpath='{.status.containerStatuses[?(@.name=="mcp-junction")].restartCount}'
+}
+first="$(serial)"
+restarts_before="$(restarts)"
+# cert-manager issues a new certificate and key once the Secret is gone; the kubelet then updates
+# the mounted files, which can take a minute or more.
+kubectl -n apps delete secret t-mcp-junction-tls
+renewed=""
+for _ in $(seq 1 120); do
+    current="$(serial 2>/dev/null || true)"
+    if [ -n "$current" ] && [ "$current" != "$first" ]; then
+        renewed="$current"
+        break
+    fi
+    sleep 2
+done
+if [ -z "$renewed" ]; then
+    echo "the pod still serves certificate $first" >&2
+    exit 1
+fi
+if [ "$(restarts)" != "$restarts_before" ]; then
+    echo "the gateway restarted to serve the renewed certificate" >&2
+    exit 1
+fi
+kubectl -n apps logs "$pod" -c mcp-junction | grep -q '"event":"tls_reloaded"'
+call_through_gateway modern
+echo "HTTPS works through the Gateway on $node_image, and a renewed certificate needs no restart"

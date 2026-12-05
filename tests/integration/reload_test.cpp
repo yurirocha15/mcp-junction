@@ -1,13 +1,16 @@
 #include "test_helpers.hpp"
+#include "test_pki.hpp"
 
 #include <gtest/gtest.h>
 
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <thread>
 
 namespace junction::test {
 namespace {
@@ -17,6 +20,46 @@ std::size_t count_logged(const GatewayRunner& runner, const std::string& text) {
     return static_cast<std::size_t>(std::count_if(
         lines.begin(), lines.end(),
         [&text](const std::string& line) { return line.find(text) != std::string::npos; }));
+}
+
+/// Two certificate authorities, each with a server certificate for 127.0.0.1, and the files the
+/// gateway serves, reached through the link `current` as in a Kubernetes Secret volume.
+struct RenewalFiles {
+    explicit RenewalFiles(const std::string& name)
+        : dir(std::filesystem::path(test_dir()) / name),
+          first(make_test_pki((dir / "first").string())),
+          second(make_test_pki((dir / "second").string())) {
+        // A renewal written halfway: the second certificate with the first one's key.
+        const auto mixed = dir / "mixed";
+        std::filesystem::create_directories(mixed);
+        const auto overwrite = std::filesystem::copy_options::overwrite_existing;
+        std::filesystem::copy_file(second.server_certificate, mixed / "server.pem", overwrite);
+        std::filesystem::copy_file(first.server_key, mixed / "server-key.pem", overwrite);
+        serve("first");
+    }
+
+    /// Points `current` at the directory @p name at once, as the kubelet updates a Secret volume.
+    void serve(const std::string& name) const {
+        const auto staged = dir / "current.next";
+        std::filesystem::remove(staged);
+        std::filesystem::create_directory_symlink(name, staged);
+        std::filesystem::rename(staged, dir / "current");
+    }
+
+    [[nodiscard]] nlohmann::json listen_tls() const {
+        return {{"certificate_file", (dir / "current" / "server.pem").string()},
+                {"key_file", (dir / "current" / "server-key.pem").string()}};
+    }
+
+    std::filesystem::path dir;
+    TestPki first;
+    TestPki second;
+};
+
+ClientSetup trusting(const TestPki& pki) {
+    ClientSetup setup;
+    setup.ca_file = pki.ca_file;
+    return setup;
 }
 
 TEST(ConfigReload, AppliesTokensLimitsTimeoutAndLogLevelWhileServing) {
@@ -114,6 +157,85 @@ TEST(ConfigReload, RefusesAWholeFileThatNeedsARestartAndKeepsServing) {
     EXPECT_EQ(metric_value(metrics, R"(junction_config_reloads_total{result="applied"})"), 0);
     EXPECT_EQ(metric_value(metrics, R"(junction_config_reloads_total{result="refused"})"), 2);
     EXPECT_EQ(call_tool(*client, "web__echo", {{"text", "still"}}).text, "still");
+}
+
+TEST(ListenTlsReload, ServesRenewedFilesToTheConnectionsAcceptedNext) {
+    const RenewalFiles files("tls-renewal-reload");
+    HttpFixture upstream;
+    auto config = test_config({{"web", http_upstream(upstream.url(), "modern")}});
+    config["listen"]["tls"] = files.listen_tls();
+    GatewayRunner runner(config);
+    const std::string url = "https://127.0.0.1:" + std::to_string(runner.port()) + "/mcp";
+    auto before = connect_client(url, true, trusting(files.first));
+    EXPECT_EQ(call_tool(*before, "web__echo", {{"text", "first"}}).text, "first");
+    EXPECT_TRUE(connect_fails(url, trusting(files.second)));
+
+    files.serve("mixed");
+    const auto refused = runner.gateway().reload(parse_config(config, "test-config.json"));
+    EXPECT_FALSE(refused.applied);
+    EXPECT_NE(refused.error.find("listen.tls"), std::string::npos) << refused.error;
+    EXPECT_FALSE(connect_fails(url, trusting(files.first)))
+        << "a refused file replaced the certificate";
+
+    files.serve("second");
+    const auto applied = runner.gateway().reload(parse_config(config, "test-config.json"));
+    ASSERT_TRUE(applied.applied) << applied.error;
+    EXPECT_TRUE(applied.changes.live.empty());
+    EXPECT_TRUE(runner.logged(R"("event":"tls_reloaded")"));
+    auto after = connect_client(url, true, trusting(files.second));
+    EXPECT_EQ(call_tool(*after, "web__echo", {{"text", "second"}}).text, "second");
+    EXPECT_TRUE(connect_fails(url, trusting(files.first)));
+    // A connection accepted before keeps the certificate it started with.
+    EXPECT_EQ(call_tool(*before, "web__echo", {{"text", "kept"}}).text, "kept");
+
+    // Client authorities apply to the connections accepted next too.
+    auto next = config;
+    next["listen"]["tls"]["client_ca_files"] = {files.second.ca_file};
+    const auto mutual = runner.gateway().reload(parse_config(next, "test-config.json"));
+    ASSERT_TRUE(mutual.applied) << mutual.error;
+    EXPECT_EQ(mutual.changes.live, std::vector<std::string>{"listen.tls"});
+    EXPECT_TRUE(connect_fails(url, trusting(files.second)));
+    auto with_certificate = trusting(files.second);
+    with_certificate.certificate_file = files.second.client_certificate;
+    with_certificate.key_file = files.second.client_key;
+    auto client = connect_client(url, true, with_certificate);
+    EXPECT_EQ(call_tool(*client, "web__echo", {{"text", "mutual"}}).text, "mutual");
+
+    const auto metrics = metrics_text(runner);
+    EXPECT_EQ(metric_value(metrics, R"(junction_tls_reloads_total{result="applied"})"), 2);
+    EXPECT_EQ(metric_value(metrics, R"(junction_tls_reloads_total{result="refused"})"), 1);
+
+    // The file check, which waits a minute between checks, does not hold up the shutdown.
+    const auto stopping = std::chrono::steady_clock::now();
+    runner.stop();
+    EXPECT_LT(std::chrono::steady_clock::now() - stopping, std::chrono::seconds(10));
+}
+
+TEST(ListenTlsReload, ServesChangedFilesWithoutASignal) {
+    const RenewalFiles files("tls-renewal-check");
+    HttpFixture upstream;
+    auto config = test_config({{"web", http_upstream(upstream.url(), "modern")}});
+    config["listen"]["tls"] = files.listen_tls();
+    config["listen"]["tls"]["check_interval_ms"] = 50;
+    GatewayRunner runner(config);
+    const std::string url = "https://127.0.0.1:" + std::to_string(runner.port()) + "/mcp";
+    EXPECT_FALSE(connect_fails(url, trusting(files.first)));
+
+    files.serve("mixed");
+    ASSERT_TRUE(
+        GatewayRunner::wait_for([&] { return runner.logged(R"("event":"tls_reload_refused")"); }));
+    EXPECT_FALSE(connect_fails(url, trusting(files.first)));
+    // The files written halfway are tried once, not again on each check while they stay.
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    const std::string refused = R"(junction_tls_reloads_total{result="refused"})";
+    EXPECT_EQ(metric_value(metrics_text(runner), refused), 1);
+
+    files.serve("second");
+    ASSERT_TRUE(GatewayRunner::wait_for([&] { return !connect_fails(url, trusting(files.second)); }));
+    EXPECT_TRUE(connect_fails(url, trusting(files.first)));
+    const auto metrics = metrics_text(runner);
+    EXPECT_EQ(metric_value(metrics, refused), 1);
+    EXPECT_EQ(metric_value(metrics, R"(junction_tls_reloads_total{result="applied"})"), 1);
 }
 
 }  // namespace

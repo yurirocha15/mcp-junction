@@ -196,6 +196,12 @@ std::string Metrics::render() const {
            std::to_string(reloads_[0].load()));
     sample(out, "junction_config_reloads_total", "result=\"refused\"",
            std::to_string(reloads_[1].load()));
+    header(out, "junction_tls_reloads_total", "counter",
+           "Loads of the client endpoint's certificate files after start, applied or refused.");
+    sample(out, "junction_tls_reloads_total", "result=\"applied\"",
+           std::to_string(tls_reloads_[0].load()));
+    sample(out, "junction_tls_reloads_total", "result=\"refused\"",
+           std::to_string(tls_reloads_[1].load()));
     header(out, "junction_oauth_key_fetches_total", "counter",
            "Fetches of the OAuth issuer's keys, done or failed.");
     sample(out, "junction_oauth_key_fetches_total", "result=\"done\"",
