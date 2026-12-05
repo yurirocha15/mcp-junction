@@ -1,0 +1,175 @@
+# The gateway's configuration, written to junction.json as JSON. docs/configuration.md in the
+# repository describes every key. The chart sets `listen.host`, `listen.port` and the whole `admin`
+# section itself: the pod listens on all its addresses, and the probes and metrics need the admin
+# endpoint.
+#
+# Since the pod listens on all addresses, the gateway starts only with `listen.tls` and `auth`
+# set, or with `listen.insecure_bind: true`, for example when an ingress terminates TLS and
+# `auth` checks tokens. Name secrets with `${VARIABLE}` (see `env`) or `file:/path` (see
+# `secretMounts`) rather than writing them here: this section is stored in a ConfigMap.
+config:
+  log_level: info
+  listen:
+    insecure_bind: false
+  upstreams: {}
+
+image:
+  repository: ghcr.io/yurirocha15/mcp-junction
+  # Defaults to the chart's appVersion.
+  tag: ""
+  # Takes precedence over the tag when set, such as "sha256:...".
+  digest: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# More than one replica needs session affinity for clients of revision 2025-11-25 or earlier:
+# their session lives in the replica that started it. See the chart's README.
+replicaCount: 1
+
+# Variables of the gateway's environment, which `${NAME}` in `config` reads.
+env: []
+#  - name: JUNCTION_CLIENT_TOKEN
+#    valueFrom:
+#      secretKeyRef:
+#        name: junction-tokens
+#        key: client
+
+envFrom: []
+
+# Secrets mounted as files, which `file:/path` in `config` reads and `listen.tls` and
+# `upstreams.<id>.tls` name. Each is mounted at its mountPath, owned by root and readable by the
+# gateway's group.
+secretMounts: []
+#  - name: tls
+#    secretName: junction-tls
+#    mountPath: /etc/mcp-junction/tls
+
+# A change to `config` restarts the pods. With false, the gateway keeps running and applies the
+# new file on SIGHUP once the kubelet has updated it (see the chart's README).
+rollOnConfigChange: true
+
+containerPorts:
+  mcp: 8080
+  admin: 9090
+
+service:
+  type: ClusterIP
+  port: 8080
+  adminPort: 9090
+  annotations: {}
+  # "ClientIP" keeps each client on one replica.
+  sessionAffinity: None
+  sessionAffinityConfig: {}
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: mcp.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+  # The gateway does not call the Kubernetes API.
+  automountServiceAccountToken: false
+
+podAnnotations: {}
+podLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 64Mi
+
+livenessProbe:
+  httpGet:
+    path: /healthz
+    port: admin
+  periodSeconds: 10
+  failureThreshold: 3
+readinessProbe:
+  httpGet:
+    path: /readyz
+    port: admin
+  periodSeconds: 5
+  failureThreshold: 2
+# Gives the gateway time to list the catalogs of its servers before liveness checks start.
+startupProbe:
+  httpGet:
+    path: /healthz
+    port: admin
+  periodSeconds: 2
+  failureThreshold: 30
+
+# Seconds the pod waits after it is told to stop before the gateway gets SIGTERM, so that the
+# endpoints stop sending it clients first.
+preStopSleepSeconds: 5
+# Must exceed preStopSleepSeconds plus `limits.shutdown_timeout_ms` (20 s by default).
+terminationGracePeriodSeconds: 35
+
+# Mounted at /tmp, the one writable directory of the read-only root file system.
+tmpVolume:
+  sizeLimit: 64Mi
+
+extraVolumes: []
+extraVolumeMounts: []
+
+# Containers that run beside the gateway, such as MCP servers it reaches on 127.0.0.1, where a
+# server may take a bearer token over plain HTTP. They are native sidecars: they start before the
+# gateway and stop after it.
+sidecars: []
+#  - name: search
+#    image: example.com/search-mcp:1.0.0
+#    args: ["--port", "8001"]
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints: []
+priorityClassName: ""
+
+podDisruptionBudget:
+  enabled: false
+  maxUnavailable: 1
+
+autoscaling:
+  enabled: false
+  minReplicas: 1
+  maxReplicas: 3
+  targetCPUUtilizationPercentage: 70
+
+metrics:
+  serviceMonitor:
+    # Needs the Prometheus Operator's ServiceMonitor resource.
+    enabled: false
+    interval: 30s
+    labels: {}
+
+# The image of the `helm test` pod, which checks that the gateway is ready.
+test:
+  image:
+    repository: busybox
+    tag: "1.38.0"

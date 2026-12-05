@@ -195,6 +195,9 @@ output, and `listen` does not apply. Its admin endpoint still starts: set `admin
 `false`, or `admin.port` to `0`, when several gateways run at once. [docs/operations.md](docs/operations.md) describes errors, metrics, logs,
 readiness and shutdown.
 
+[docs/deployment.md](docs/deployment.md) describes the container image each release publishes,
+a Docker Compose example, and the Helm chart for Kubernetes.
+
 ## Contributing
 
 See [docs/contributing.md](docs/contributing.md).

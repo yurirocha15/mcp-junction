@@ -1,0 +1,45 @@
+# The gateway in a container, serving the servers junction.json names to clients on port 8080.
+#
+#   chmod go-w junction.json
+#   export JUNCTION_USER="$(id -u):$(id -g)" JUNCTION_CLIENT_TOKEN="$(openssl rand -hex 24)"
+#   docker compose up -d
+#
+# The gateway reads junction.json only when its owner runs it and no other user may write it,
+# hence the chmod and JUNCTION_USER. Clients send JUNCTION_CLIENT_TOKEN as a bearer token.
+services:
+  junction:
+    image: ghcr.io/yurirocha15/mcp-junction:0.1.0
+    # To build the image from this checkout instead:
+    # build: ../..
+    user: ${JUNCTION_USER:?set JUNCTION_USER to the owner of junction.json, such as "$(id -u):$(id -g)"}
+    environment:
+      JUNCTION_CLIENT_TOKEN: ${JUNCTION_CLIENT_TOKEN:?set JUNCTION_CLIENT_TOKEN to the token clients send}
+    volumes:
+      - ./junction.json:/etc/mcp-junction/junction.json:ro
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:9090:9090"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    # The gateway stops within limits.shutdown_timeout_ms (20 s by default) of SIGTERM.
+    stop_grace_period: 25s
+    # Healthy once every required server has listed its catalog. The image has bash but no HTTP
+    # client, so the check speaks HTTP itself.
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -c
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/9090
+          && printf 'GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3
+          && head -n 1 <&3 | grep -q ' 200 '
+      interval: 10s
+      timeout: 3s
+      start_period: 30s

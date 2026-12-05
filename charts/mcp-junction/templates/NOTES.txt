@@ -1,0 +1,16 @@
+The gateway serves MCP clients at the path /mcp of the service {{ include "mcp-junction.fullname" . }}, port {{ .Values.service.port }}.
+
+From your machine:
+
+  kubectl --namespace {{ .Release.Namespace }} port-forward service/{{ include "mcp-junction.fullname" . }} 8080:{{ .Values.service.port }}
+
+then connect a client to http://127.0.0.1:8080/mcp.
+
+Readiness and the state of each server:
+
+  kubectl --namespace {{ .Release.Namespace }} port-forward service/{{ include "mcp-junction.fullname" . }} 9090:{{ .Values.service.adminPort }}
+  curl http://127.0.0.1:9090/readyz
+{{- if gt (int .Values.replicaCount) 1 }}
+
+With {{ .Values.replicaCount }} replicas, clients of protocol revision 2025-11-25 or earlier need session affinity: each session lives in the replica that started it.
+{{- end }}

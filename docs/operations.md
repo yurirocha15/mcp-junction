@@ -16,12 +16,8 @@ limit, fails its start.
 
 ## Container
 
-The image from the `Dockerfile` runs the gateway as user `junction` (uid 10001) with
-`--config /etc/mcp-junction/junction.json`. Mount a configuration file owned by root or by uid
-10001, or run the container with `--user` set to the file's owner. To be reachable from outside
-the container, the file must set `listen.host` to `0.0.0.0` with `listen.tls` and `auth`, or with
-`insecure_bind: true`, and `admin.host` to `0.0.0.0` with `admin.insecure_bind: true`. Servers the
-gateway launches must be installed in an image built on this one.
+[Deployment](deployment.md) describes the container image, the Docker Compose example and the
+Helm chart.
 
 ## Errors
 

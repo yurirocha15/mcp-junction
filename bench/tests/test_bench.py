@@ -25,15 +25,23 @@ import verify_gateway  # noqa: E402
 
 
 class FakeGateway:
-    """Answers tools/list with the given names, in pages of two, and tools/call with a text."""
+    """Answers tools/list with the given names, in pages of two, and tools/call with a text.
 
-    def __init__(self, names: list[str], text: str, refuse: bool = False):
+    With a token, a request without it as its bearer token gets status 401.
+    """
+
+    def __init__(self, names: list[str], text: str, refuse: bool = False,
+                 token: str | None = None):
         names_ = names
         text_ = text
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self) -> None:  # noqa: N802 - the handler interface
                 request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if token is not None and self.headers.get("Authorization") != f"Bearer {token}":
+                    self.send_response(401)
+                    self.end_headers()
+                    return
                 if refuse:
                     self.send_response(400)
                     self.end_headers()
@@ -110,6 +118,17 @@ def test_gate_stops_waiting_when_the_gateway_refuses_the_request() -> None:
                                               cells.WORKLOADS["echo"], 30, url)
     assert not result.ok and "HTTP 400" in result.reason
     assert time.monotonic() - started < 5
+
+
+@pytest.mark.parametrize("era", cells.ERAS)
+def test_gate_sends_the_bearer_token_it_is_given(era: str) -> None:
+    workload = cells.WORKLOADS["echo"]
+    with FakeGateway(junction_names(workload), "hello", token="secret-token") as url:
+        refused = verify_gateway.gate(cells.CELLS["junction"], era, workload, url)
+        accepted = verify_gateway.gate(cells.CELLS["junction"], era, workload, url,
+                                       token="secret-token")
+    assert not refused.ok and "HTTP 401" in refused.reason
+    assert accepted.ok, accepted.reason
 
 
 def test_check_listing_reports_names_listed_twice() -> None:

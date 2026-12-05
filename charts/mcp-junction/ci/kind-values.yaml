@@ -1,0 +1,40 @@
+# The chart test in a kind cluster: the benchmark's upstream server in a sidecar as server u00, a
+# client token from the environment and a second one from a mounted file.
+image:
+  repository: mcp-junction
+  tag: ci
+  pullPolicy: Never
+config:
+  listen:
+    insecure_bind: true
+  auth:
+    tokens:
+      - principal: env-client
+        token: "${JUNCTION_CLIENT_TOKEN}"
+      - principal: file-client
+        token: "file:/etc/mcp-junction/secrets/client-token"
+  upstreams:
+    u00:
+      url: http://127.0.0.1:18700/mcp
+env:
+  - name: JUNCTION_CLIENT_TOKEN
+    valueFrom:
+      secretKeyRef:
+        name: junction-ci
+        key: env-token
+secretMounts:
+  - name: client
+    secretName: junction-ci-file
+    mountPath: /etc/mcp-junction/secrets
+podDisruptionBudget:
+  enabled: true
+sidecars:
+  - name: upstream
+    image: junction-bench-upstream:ci
+    imagePullPolicy: Never
+    args: ["--port", "18700", "--servers", "1", "--tools", "0", "--threads", "2"]
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: ["ALL"]

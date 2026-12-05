@@ -1,0 +1,21 @@
+{
+  "listen": {
+    "host": "0.0.0.0",
+    "port": 8080,
+    "insecure_bind": true
+  },
+  "auth": {
+    "tokens": [{"principal": "client", "token": "${JUNCTION_CLIENT_TOKEN}"}]
+  },
+  "admin": {
+    "host": "0.0.0.0",
+    "port": 9090,
+    "insecure_bind": true
+  },
+  "upstreams": {
+    "search": {
+      "url": "http://search.internal:8001/mcp",
+      "required": false
+    }
+  }
+}

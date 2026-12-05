@@ -1,0 +1,19 @@
+apiVersion: v2
+name: mcp-junction
+description: An MCP gateway that serves the tools, prompts and resources of several MCP servers on one endpoint
+type: application
+# The release workflow sets both to the version of the tag it publishes.
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.34.0-0"
+home: https://github.com/yurirocha15/mcp-junction
+sources:
+  - https://github.com/yurirocha15/mcp-junction
+keywords:
+  - mcp
+  - gateway
+maintainers:
+  - name: Yuri Rocha
+    email: yuri@yurirocha.com
+annotations:
+  artifacthub.io/license: Apache-2.0

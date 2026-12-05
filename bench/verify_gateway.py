@@ -53,8 +53,9 @@ def parse_answer(content_type: str, body: str, request_id: int) -> dict[str, Any
 class McpClient:
     """A minimal client of the two protocol eras the benchmark runs."""
 
-    def __init__(self, url: str, era: str, timeout: float = 30.0):
+    def __init__(self, url: str, era: str, timeout: float = 30.0, token: str | None = None):
         self.url, self.era, self.timeout = url, era, timeout
+        self.auth = {"Authorization": f"Bearer {token}"} if token else {}
         self.session: str | None = None
         self.next_id = 0
 
@@ -62,7 +63,7 @@ class McpClient:
         request = urllib.request.Request(
             self.url, data=json.dumps(payload).encode(), method="POST",
             headers={"Accept": "application/json, text/event-stream",
-                     "Content-Type": "application/json", **headers})
+                     "Content-Type": "application/json", **self.auth, **headers})
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 return (response.headers.get("Content-Type", ""), response.read().decode(),
@@ -157,9 +158,9 @@ def check_listing(expected: set[str], listed: list[str]) -> str:
 
 
 def gate(cell: cells.Cell, era: str, workload: cells.Workload, url: str | None = None,
-         timeout: float = 30.0) -> GateResult:
+         timeout: float = 30.0, token: str | None = None) -> GateResult:
     """Run the correctness gate once against a cell that is up."""
-    client = McpClient(url or cell.url(), era, timeout)
+    client = McpClient(url or cell.url(), era, timeout, token)
     expected = cell.expected_tools(workload)
     try:
         listed = client.list_tools()
@@ -208,9 +209,10 @@ def main() -> int:
     parser.add_argument("--era", choices=cells.ERAS, required=True)
     parser.add_argument("--workload", choices=sorted([*cells.WORKLOADS, "startup"]), required=True)
     parser.add_argument("--url", help="the cell's endpoint, if not the benchmark's port")
+    parser.add_argument("--token", help="a bearer token the endpoint accepts")
     args = parser.parse_args()
     workload = cells.STARTUP if args.workload == "startup" else cells.WORKLOADS[args.workload]
-    result = gate(cells.CELLS[args.cell], args.era, workload, args.url)
+    result = gate(cells.CELLS[args.cell], args.era, workload, args.url, token=args.token)
     print(json.dumps(result.to_json(), indent=2))
     return 0 if result.ok else 1
 
