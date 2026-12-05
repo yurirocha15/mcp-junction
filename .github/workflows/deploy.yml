@@ -1,0 +1,132 @@
+name: Deploy
+
+# The container image, the Compose example and the Helm chart. Runs when a file a job reads changes.
+on:
+  push:
+    branches: [main]
+    paths:
+      - src/**
+      - CMakeLists.txt
+      - Dockerfile
+      - .dockerignore
+      - charts/**
+      - examples/docker/**
+      - bench/upstream/**
+      - bench/cells.py
+      - bench/smoke_image.py
+      - bench/verify_gateway.py
+      - .github/kind/**
+      - .github/workflows/deploy.yml
+  pull_request:
+    paths:
+      - src/**
+      - CMakeLists.txt
+      - Dockerfile
+      - .dockerignore
+      - charts/**
+      - examples/docker/**
+      - bench/upstream/**
+      - bench/cells.py
+      - bench/smoke_image.py
+      - bench/verify_gateway.py
+      - .github/kind/**
+      - .github/workflows/deploy.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  HELM_VERSION: v4.3.2
+
+jobs:
+  chart:
+    name: chart
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - name: Lint the chart
+        run: helm lint --strict charts/mcp-junction -f charts/mcp-junction/ci/kind-values.yaml
+      - name: Render every optional resource
+        run: >
+          helm template t charts/mcp-junction -f charts/mcp-junction/ci/kind-values.yaml
+          --set ingress.enabled=true --set autoscaling.enabled=true
+          --set podDisruptionBudget.enabled=true --set metrics.serviceMonitor.enabled=true
+          --set replicaCount=2 > /dev/null
+      - name: Check that the chart refuses a configuration the gateway would refuse
+        run: |
+          for values in "config.upstreams.u00.url=http://u/mcp" "config.listen.insecure_bind=true"; do
+            if helm template t charts/mcp-junction --set "$values" > /dev/null; then
+              echo "the chart rendered with only $values set" >&2
+              exit 1
+            fi
+          done
+      - name: Check the Compose file
+        working-directory: examples/docker
+        env:
+          JUNCTION_USER: "1000:1000"
+          JUNCTION_CLIENT_TOKEN: ci-compose-token-0123456789
+        run: docker compose config --quiet
+
+  image:
+    name: image (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the gateway image
+        run: docker build -t mcp-junction:ci .
+      - name: Build the benchmark's upstream image
+        run: docker build -f bench/upstream/Dockerfile -t junction-bench-upstream:ci .
+      - name: Start the image, call through it, stop it
+        run: >
+          python3 bench/smoke_image.py --image mcp-junction:ci
+          --upstream-image junction-bench-upstream:ci
+      - name: Run the Compose example until it is healthy
+        working-directory: examples/docker
+        env:
+          JUNCTION_CLIENT_TOKEN: ci-compose-token-0123456789
+        run: |
+          chmod go-w junction.json
+          export JUNCTION_USER="$(id -u):$(id -g)"
+          printf 'services:\n  junction:\n    image: mcp-junction:ci\n' > ci.override.yaml
+          docker compose -f compose.yaml -f ci.override.yaml up --detach --wait --wait-timeout 60
+          curl --fail --silent --show-error http://127.0.0.1:9090/readyz
+          docker compose -f compose.yaml -f ci.override.yaml down
+      - if: matrix.arch == 'amd64'
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - if: matrix.arch == 'amd64'
+        uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          version: v0.33.0
+          install_only: true
+      # The oldest and the newest Kubernetes versions kind v0.33.0 lists.
+      - name: Install the chart in Kubernetes 1.34
+        if: matrix.arch == 'amd64'
+        run: >
+          .github/kind/test_chart.sh
+          kindest/node:v1.34.11@sha256:44e222ee2132dab25ff87301682f89eb82c7880ea3a1bf543bfe9708fd08d67d
+      - name: Install the chart in Kubernetes 1.37
+        if: matrix.arch == 'amd64'
+        run: >
+          .github/kind/test_chart.sh
+          kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
