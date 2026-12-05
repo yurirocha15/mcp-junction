@@ -111,7 +111,7 @@ Durations are in milliseconds.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `clients_per_upstream` | `2` | Sessions with each HTTP server, 1 to 16. Calls take the sessions in turn, and each session keeps open between calls as many connections as its share of the server's in-flight limit. |
+| `clients_per_upstream` | `8` | Sessions with each HTTP server, 1 to 16. At start the first one opens, then the others at once. Calls take the sessions in turn, and each session keeps open between calls as many connections as its share of the server's in-flight limit. A session handles the answers to its calls one at a time, so with fewer sessions calls under load wait longer on one another. |
 | `max_inflight_calls` | `100` | Calls the gateway forwards at once, over all servers. |
 | `max_inflight_per_upstream` | `64` | Calls forwarded to one server at once. A server's effective value is at most `max_inflight_calls`. |
 | `max_result_bytes` | `4194304` (4 MiB) | The largest result a server may send. A server message may hold 64 KiB more for its envelope. |

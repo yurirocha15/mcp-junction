@@ -74,9 +74,10 @@ class Upstream : public std::enable_shared_from_this<Upstream> {
     [[nodiscard]] InFlightLimit& limit() { return limit_; }
     [[nodiscard]] UpstreamMetrics& metrics() { return *upstream_metrics_; }
 
-    /// Connects every session and reads the catalog through each, so every session has seen
-    /// the tool list it calls with. Returns the first session's catalog; throws when a session
-    /// cannot connect, a list breaks a limit, or two sessions list different entries.
+    /// Connects the first session, then every other one at once, and reads the catalog through
+    /// each, so every session has seen the tool list it calls with. Returns the first session's
+    /// catalog; throws when a session cannot connect, a list breaks a limit, or two sessions list
+    /// different entries.
     mcp::Task<Catalog> start();
 
     /// Sends @p method to the next session that is up, and returns the result. Throws McpError
@@ -128,6 +129,9 @@ class Upstream : public std::enable_shared_from_this<Upstream> {
 
     std::shared_ptr<mcp::Client> make_client(const std::shared_ptr<Session>& session);
     mcp::Task<Catalog> open_session(std::shared_ptr<Session> session, bool count_exclusions);
+    /// Opens every session after the first at once, on a strand that counts them as they finish.
+    /// Returns once all have finished: the fingerprints of their catalogs, or the first failure.
+    mcp::Task<std::vector<std::vector<std::string>>> open_others();
     std::shared_ptr<mcp::Client> pick();
     void on_process_exit(const std::shared_ptr<Session>& session, std::uint64_t generation,
                          bool requested);

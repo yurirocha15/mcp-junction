@@ -14,13 +14,17 @@
 #include <mcp/transport/http_client.hpp>
 #include <mcp/transport/transport.hpp>
 
+#include <boost/asio/bind_executor.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
 #include <boost/asio/redirect_error.hpp>
+#include <boost/asio/strand.hpp>
+#include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
 
 #include <algorithm>
 #include <cmath>
+#include <exception>
 #include <iterator>
 #include <optional>
 #include <random>
@@ -447,21 +451,63 @@ mcp::Task<Catalog> Upstream::open_session(std::shared_ptr<Session> session, bool
     }
 }
 
+mcp::Task<std::vector<std::vector<std::string>>> Upstream::open_others() {
+    struct Opening {
+        Opening(const boost::asio::any_io_executor& strand, std::size_t count)
+            : done(strand), fingerprints(count), pending(count) {}
+
+        boost::asio::steady_timer done;
+        std::vector<std::vector<std::string>> fingerprints;
+        std::exception_ptr failure;
+        std::size_t pending;
+    };
+    // Runs on the strand that the handlers below run on, so `pending` is read and written there only.
+    const auto strand = co_await boost::asio::this_coro::executor;
+    auto opening = std::make_shared<Opening>(strand, sessions_.size() - 1);
+    for (std::size_t i = 1; i < sessions_.size(); ++i) {
+        boost::asio::co_spawn(executor_.get(), open_session(sessions_[i], false),
+                              boost::asio::bind_executor(
+                                  strand, [opening, i](std::exception_ptr failure, Catalog catalog) {
+                                      if (failure) {
+                                          if (!opening->failure) {
+                                              opening->failure = std::move(failure);
+                                          }
+                                      } else {
+                                          opening->fingerprints[i - 1] = catalog.fingerprint();
+                                      }
+                                      if (--opening->pending == 0) {
+                                          opening->done.cancel();
+                                      }
+                                  }));
+    }
+    while (opening->pending != 0) {
+        opening->done.expires_at(std::chrono::steady_clock::time_point::max());
+        boost::system::error_code ignored;
+        co_await opening->done.async_wait(
+            boost::asio::redirect_error(boost::asio::use_awaitable, ignored));
+    }
+    if (opening->failure) {
+        std::rethrow_exception(opening->failure);
+    }
+    co_return std::move(opening->fingerprints);
+}
+
 mcp::Task<Catalog> Upstream::start() {
     Catalog first;
     try {
-        for (std::size_t i = 0; i < sessions_.size(); ++i) {
-            Catalog catalog = co_await open_session(sessions_[i], i == 0);
-            if (i == 0) {
-                first = std::move(catalog);
-                std::scoped_lock lock(fingerprint_mutex_);
-                fingerprint_ = first.fingerprint();
-            } else {
-                std::scoped_lock lock(fingerprint_mutex_);
-                if (catalog.fingerprint() != fingerprint_) {
-                    throw CatalogError("upstream " + config_.id +
-                                       " listed different entries on another session");
-                }
+        // The first session opens alone: the others reuse what it obtains, such as an OAuth token.
+        first = co_await open_session(sessions_.front(), true);
+        {
+            std::scoped_lock lock(fingerprint_mutex_);
+            fingerprint_ = first.fingerprint();
+        }
+        const auto others = co_await boost::asio::co_spawn(boost::asio::make_strand(executor_.get()),
+                                                           open_others(), boost::asio::use_awaitable);
+        std::scoped_lock lock(fingerprint_mutex_);
+        for (const auto& other : others) {
+            if (other != fingerprint_) {
+                throw CatalogError("upstream " + config_.id +
+                                   " listed different entries on another session");
             }
         }
     } catch (...) {

@@ -188,7 +188,7 @@ struct Config {
     std::size_t io_threads = 2;
     std::string log_level = "info";
 
-    std::size_t clients_per_upstream = 2;
+    std::size_t clients_per_upstream = 8;
     std::size_t max_inflight_calls = 100;
     std::size_t max_inflight_per_upstream = 64;
     std::size_t max_result_bytes = 4 * g_MIB;

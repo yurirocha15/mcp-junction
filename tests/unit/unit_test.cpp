@@ -165,7 +165,7 @@ TEST(MemoryBudget, DefaultConfigLoadsAndBreakingConfigIsRefused) {
     EXPECT_EQ(defaults.max_inflight_calls, 100U);
     EXPECT_DOUBLE_EQ(defaults.amplification, 3.0);
     EXPECT_EQ(defaults.response_cap_bytes(), 4 * g_MIB + 64 * g_KIB);
-    EXPECT_EQ(defaults.clients_per_upstream, 2U);
+    EXPECT_EQ(defaults.clients_per_upstream, 8U);
 
     const auto with_inflight = [](std::size_t calls) {
         nlohmann::json document = one_upstream();
@@ -205,7 +205,7 @@ TEST(MemoryBudget, DefaultConfigLoadsAndBreakingConfigIsRefused) {
         {"upstreams", {{"web", {{"url", "http://127.0.0.1:1/mcp"}}}, {"files", {{"command", {"x"}}}}}}};
     const Config sessions = parse_config(mixed, "a.json", fake_env({}));
     for (const auto& upstream : sessions.upstreams) {
-        EXPECT_EQ(upstream.clients, upstream.launched() ? 1U : 2U) << upstream.id;
+        EXPECT_EQ(upstream.clients, upstream.launched() ? 1U : 8U) << upstream.id;
     }
 }
 

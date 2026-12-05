@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <filesystem>
 #include <functional>
 #include <future>
@@ -152,6 +153,60 @@ TEST(CatalogCaps, OverCapUpstreamFailsReadiness) {
     }
 }
 
+TEST(UpstreamStart, SessionsOpenAtOnceAndMustListTheSameEntries) {
+    {
+        // The first session opens alone. Each server/discover of the other seven waits until all
+        // seven have sent theirs, which sessions opened one after another never do.
+        struct Meeting {
+            std::mutex mutex;
+            std::condition_variable arrived;
+            std::size_t seen = 0;
+            std::size_t waiting = 0;
+            std::size_t most = 0;
+        };
+        auto meeting = std::make_shared<Meeting>();
+        ScriptedUpstream upstream(
+            [meeting](const nlohmann::json& message) -> std::optional<ScriptedReply> {
+                if (message.value("method", "") == "server/discover") {
+                    std::unique_lock lock(meeting->mutex);
+                    if (++meeting->seen > 1) {
+                        meeting->most = std::max(meeting->most, ++meeting->waiting);
+                        meeting->arrived.notify_all();
+                        meeting->arrived.wait_for(lock, std::chrono::seconds(5),
+                                                  [&] { return meeting->waiting >= 7; });
+                    }
+                }
+                return std::nullopt;
+            });
+        GatewayRunner runner(test_config({{"s", http_upstream(upstream.url(), "modern")}}));
+        {
+            std::scoped_lock lock(meeting->mutex);
+            EXPECT_EQ(meeting->seen, 8U);
+            EXPECT_EQ(meeting->most, 7U);
+        }
+        EXPECT_EQ(upstream.requests("tools/list"), 8U) << "each session read the catalog";
+    }
+    {
+        // One of the eight lists answers with other entries: the start is refused, and the next
+        // one, where all agree, succeeds.
+        auto lists = std::make_shared<std::atomic<int>>(0);
+        ScriptedUpstream upstream([lists](
+                                      const nlohmann::json& message) -> std::optional<ScriptedReply> {
+            if (message.value("method", "") == "tools/list" && ++*lists == 3) {
+                const nlohmann::json other = {{"name", "other"}, {"inputSchema", {{"type", "object"}}}};
+                return ScriptedUpstream::result(message, {{"tools", nlohmann::json::array({other})}});
+            }
+            return std::nullopt;
+        });
+        GatewayRunner runner(test_config({{"s", http_upstream(upstream.url(), "modern")}}), false);
+        EXPECT_TRUE(GatewayRunner::wait_for([&] { return runner.gateway().ready(); }));
+        EXPECT_TRUE(runner.logged("listed different entries on another session"));
+        EXPECT_GE(upstream.requests("tools/list"), 16U);
+        auto client = connect_client(runner.url(), true);
+        EXPECT_EQ(all_tool_names(*client), std::vector<std::string>{"s__echo"});
+    }
+}
+
 TEST(MirroredArguments, CallsAfterStartAndAfterRestart) {
     FixtureOptions modern_only;
     modern_only.legacy = false;
@@ -175,11 +230,11 @@ TEST(MirroredArguments, CallsAfterStartAndAfterRestart) {
     EXPECT_EQ(modern.state().annotated.load(), 200U) << "each call ran exactly once";
     EXPECT_EQ(modern.header_mismatch_rejections(), 0U);
 
-    // Both sessions of the legacy upstream exist and carry calls.
+    // Every session of the legacy upstream exists and carries calls.
     for (int i = 0; i < 20; ++i) {
         ASSERT_FALSE(call_tool(*client, "old__echo", {{"text", "x"}}).is_error);
     }
-    EXPECT_EQ(legacy.session_count(), 2U);
+    EXPECT_EQ(legacy.session_count(), 8U);
     EXPECT_EQ(legacy.state().echoes.load(), 20U);
 
     // After the launched server restarts, its calls go on.
