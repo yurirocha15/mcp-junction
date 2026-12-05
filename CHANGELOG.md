@@ -24,6 +24,7 @@ All notable changes to this project are documented in this file. The format foll
 - A server's refusal of a request's params, and its answer that a resource does not exist, reach the client with the matching JSON-RPC error instead of an internal error.
 - Sessions with HTTP servers keep open the connections their share of in-flight calls uses, and client sessions keep the last 16 events (1 MiB) for resuming streams.
 - The gateway holds eight sessions with each HTTP server by default, so calls under load wait less on one another's answers.
+- The container image runs the gateway under tini, as uid and gid 10001.
 - Progress a server reports for a call reaches the client that asked for progress; the server is asked for progress only then.
 - Questions a server of revision 2026-07-28 asks during a call (elicitation, sampling, roots) reach a client that declared it can answer them.
 - Clients that subscribe to a resource, with resources/subscribe or a subscriptions/listen stream, get the updates its server reports.
