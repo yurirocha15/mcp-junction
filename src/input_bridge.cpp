@@ -14,6 +14,7 @@
 
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace junction {
@@ -58,9 +59,9 @@ std::shared_ptr<const mcp::InputAnswerer> InputBridge::answerer(mcp::ClientCapab
     auto answerer = std::make_shared<mcp::InputAnswerer>();
     answerer->capabilities = std::move(capabilities);
     answerer->answer = [self = shared_from_this()](
-                           const std::string& method,
+                           std::string_view method,
                            const nlohmann::json& params) -> mcp::Task<nlohmann::json> {
-        auto question = std::make_shared<Question>(self->strand_, method, params);
+        auto question = std::make_shared<Question>(self->strand_, std::string(method), params);
         return boost::asio::co_spawn(self->strand_, hand_over(self, std::move(question)),
                                      boost::asio::use_awaitable);
     };

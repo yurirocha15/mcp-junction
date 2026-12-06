@@ -34,6 +34,7 @@
 
 #include <csignal>
 #include <exception>
+#include <string_view>
 #include <thread>
 
 namespace junction {
@@ -204,7 +205,8 @@ Gateway::Gateway(Config config, std::shared_ptr<Logger> logger, EnvLookup env)
         });
     // resources/unsubscribe is not counted: the SDK reports it without the session, also from a
     // session that never subscribed, so one client could end another's updates.
-    server_.on_subscribe([this](const std::string& uri) { subscribe_resource(uri); });
+    server_.on_subscribe(
+        [this](const mcp::Context&, std::string_view uri) { subscribe_resource(std::string(uri)); });
     server_.on_listen([this](const mcp::ListenEvent& event) { listen_changed(event); });
 }
 
@@ -236,8 +238,8 @@ void Gateway::run() {
                                                    const mcp::ScopeRequestContext&) { return scopes; });
             }
             // Configured tokens are checked first, then the token is read as an access token.
-            manager.set_async_bearer_token_validator([this, checker = oauth_](std::string token) {
-                return checker->check(std::move(token), tokens());
+            manager.set_async_bearer_token_validator([this, checker = oauth_](std::string_view token) {
+                return checker->check(std::string(token), tokens());
             });
         } else if (!config_.client_tokens.empty()) {
             manager.set_bearer_token_validator([this](std::string_view token) {

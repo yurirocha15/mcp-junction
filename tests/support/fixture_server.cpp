@@ -342,8 +342,10 @@ void add_fixture_features(mcp::Server& server, std::shared_ptr<FixtureState> sta
     }
     if (options.subscriptions) {
         server.capabilities().resources->subscribe = true;
-        server.on_subscribe([state](const std::string&) { state->subscribed.fetch_add(1); });
-        server.on_unsubscribe([state](const std::string&) { state->unsubscribed.fetch_add(1); });
+        server.on_subscribe(
+            [state](const mcp::Context&, std::string_view) { state->subscribed.fetch_add(1); });
+        server.on_unsubscribe(
+            [state](const mcp::Context&, std::string_view) { state->unsubscribed.fetch_add(1); });
         server.on_listen([state](const mcp::ListenEvent& event) {
             if (event.resource_uris.empty()) {
                 return;

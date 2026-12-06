@@ -42,7 +42,7 @@ option(MCP_JUNCTION_BENCH_STATIC
        OFF)
 # The SDK commit the gateway builds against. MCP_JUNCTION_SDK_GIT_TAG overrides
 # it, so a changed pin reaches existing build directories too.
-set(_junction_sdk_pin "53db668347c1b59ec52125a16b128e35d3d3138e")
+set(_junction_sdk_pin "2c89fdd4f56156334f93ab302c12d91e749dde1b")
 set(MCP_JUNCTION_SDK_GIT_TAG
     ""
     CACHE STRING "mcp-cpp-sdk commit or tag to fetch instead of the pinned one")

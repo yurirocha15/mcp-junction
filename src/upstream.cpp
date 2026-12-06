@@ -28,6 +28,7 @@
 #include <iterator>
 #include <optional>
 #include <random>
+#include <string_view>
 #include <utility>
 
 namespace junction {
@@ -270,13 +271,13 @@ std::shared_ptr<mcp::Client> Upstream::make_client(const std::shared_ptr<Session
             if (!token.empty()) {
                 client_transport.set_bearer_token_provider([token] { return token; });
             }
-            client_transport.set_warning_handler([weak, counts_exclusions](const std::string& warning) {
+            client_transport.set_warning_handler([weak, counts_exclusions](std::string_view warning) {
                 if (auto self = weak.lock()) {
                     if (counts_exclusions) {
                         self->upstream_metrics_->catalog_excluded.fetch_add(1);
                     }
-                    self->logger_.warn("upstream_warning",
-                                       {{"upstream", self->config_.id}, {"warning", warning}});
+                    self->logger_.warn("upstream_warning", {{"upstream", self->config_.id},
+                                                            {"warning", std::string(warning)}});
                 }
             });
         };
