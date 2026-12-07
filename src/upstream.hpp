@@ -52,9 +52,11 @@ std::map<std::string, std::string> child_environment(const UpstreamConfig& confi
 
 /// One upstream MCP server and the gateway's sessions with it.
 ///
-/// Calls go to the sessions in turn. A launched server that ends is started again by the SDK
-/// within `max_restarts`; past that the session is rebuilt after a growing pause. An HTTP
-/// upstream that stops answering trips the circuit breaker, which a list request probes.
+/// The first session opens at start, and another, up to `clients`, once a call finds every open
+/// one with a call in flight. Calls go to an open session without one, taking them in turn. A
+/// launched server that ends is started again by the SDK within `max_restarts`; past that the
+/// session is rebuilt after a growing pause. An HTTP upstream that stops answering trips the
+/// circuit breaker, which a list request probes.
 class Upstream : public std::enable_shared_from_this<Upstream> {
    public:
     /// What the gateway does when an upstream reports a changed list.
@@ -74,10 +76,10 @@ class Upstream : public std::enable_shared_from_this<Upstream> {
     [[nodiscard]] InFlightLimit& limit() { return limit_; }
     [[nodiscard]] UpstreamMetrics& metrics() { return *upstream_metrics_; }
 
-    /// Connects the first session, then every other one at once, and reads the catalog through
-    /// each, so every session has seen the tool list it calls with. Returns the first session's
-    /// catalog; throws when a session cannot connect, a list breaks a limit, or two sessions list
-    /// different entries.
+    /// Connects the first session and reads the catalog through it. Returns the catalog; throws
+    /// when the session cannot connect or a list breaks a limit. The other sessions open as calls
+    /// need them, and each reads the catalog too, so every session has seen the tool list it
+    /// calls with.
     mcp::Task<Catalog> start();
 
     /// Sends @p method to the next session that is up, and returns the result. Throws McpError
@@ -126,13 +128,23 @@ class Upstream : public std::enable_shared_from_this<Upstream> {
 
    private:
     struct Session;
+    /// The session a call goes to, and its client.
+    struct Picked {
+        std::shared_ptr<Session> session;
+        std::shared_ptr<mcp::Client> client;
+    };
 
     std::shared_ptr<mcp::Client> make_client(const std::shared_ptr<Session>& session);
     mcp::Task<Catalog> open_session(std::shared_ptr<Session> session, bool count_exclusions);
-    /// Opens every session after the first at once, on a strand that counts them as they finish.
-    /// Returns once all have finished: the fingerprints of their catalogs, or the first failure.
-    mcp::Task<std::vector<std::vector<std::string>>> open_others();
-    std::shared_ptr<mcp::Client> pick();
+    /// Starts opening the next session, unless one is opening, all are open, or the pause after
+    /// a failed opening has not passed.
+    void open_another();
+    /// Opens @p session; it takes calls once it has read the catalog. A catalog with other entries
+    /// than the first session's marks the upstream's catalog stale.
+    mcp::Task<void> open_more(std::shared_ptr<Session> session);
+    /// The open session without a call in flight that comes next in turn; with none, the next
+    /// one in turn, and another session starts opening.
+    Picked pick();
     void on_process_exit(const std::shared_ptr<Session>& session, std::uint64_t generation,
                          bool requested);
     void schedule_rebuild(std::shared_ptr<Session> session);
@@ -171,6 +183,14 @@ class Upstream : public std::enable_shared_from_this<Upstream> {
     InFlightLimit limit_;
     CircuitBreaker circuit_;
     std::vector<std::shared_ptr<Session>> sessions_;
+    /// Sessions that have opened: calls go to sessions_[0] to sessions_[opened_ - 1].
+    std::atomic<std::size_t> opened_{0};
+    /// sessions_[opened_] is opening.
+    std::atomic<bool> opening_{false};
+    /// Openings that failed since the last one that succeeded; written by the opening only.
+    std::size_t open_failures_ = 0;
+    /// The steady clock time, in its ticks, before which no session starts opening.
+    std::atomic<std::chrono::steady_clock::rep> next_open_{0};
     std::atomic<std::size_t> next_{0};
     std::atomic<bool> closing_{false};
     std::atomic<std::int64_t> running_children_{0};

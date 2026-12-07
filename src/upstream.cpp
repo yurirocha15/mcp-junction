@@ -14,12 +14,9 @@
 #include <mcp/transport/http_client.hpp>
 #include <mcp/transport/transport.hpp>
 
-#include <boost/asio/bind_executor.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
 #include <boost/asio/redirect_error.hpp>
-#include <boost/asio/strand.hpp>
-#include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
 
 #include <algorithm>
@@ -123,6 +120,21 @@ mcp::auth::ClientCredentialsConfig oauth_settings(const UpstreamConfig& upstream
     return settings;
 }
 
+/// Counts a call on its session while it is in flight.
+class InFlightCall {
+   public:
+    explicit InFlightCall(std::atomic<std::size_t>& calls) : calls_(calls) {
+        calls_.fetch_add(1, std::memory_order_relaxed);
+    }
+    ~InFlightCall() { calls_.fetch_sub(1, std::memory_order_relaxed); }
+
+    InFlightCall(const InFlightCall&) = delete;
+    InFlightCall& operator=(const InFlightCall&) = delete;
+
+   private:
+    std::atomic<std::size_t>& calls_;
+};
+
 }  // namespace
 
 std::chrono::milliseconds restart_backoff(std::size_t attempt, std::chrono::milliseconds initial,
@@ -165,6 +177,8 @@ struct Upstream::Session {
     std::atomic<std::size_t> exits{0};
     /// The current client has connected and read its catalog.
     std::atomic<bool> serving{false};
+    /// Calls in flight on this session.
+    std::atomic<std::size_t> calls{0};
     std::size_t rebuild_attempt = 0;
     std::shared_ptr<boost::asio::steady_timer> timer;
 
@@ -254,7 +268,7 @@ std::shared_ptr<mcp::Client> Upstream::make_client(const std::shared_ptr<Session
         mcp::HttpEndpointOptions http;
         const std::size_t cap = global_.response_cap_bytes();
         const bool counts_exclusions = session->index == 0;
-        // Calls take the sessions in turn, so each session keeps open as many connections as its
+        // Calls spread over the sessions, so each session keeps open as many connections as its
         // share of the calls in flight to this upstream may use at once.
         const std::size_t idle = (limit_.limit() + sessions_.size() - 1) / sessions_.size();
         http.configure = [weak, cap, idle, counts_exclusions, tls = tls_, token = config_.bearer_token,
@@ -452,65 +466,12 @@ mcp::Task<Catalog> Upstream::open_session(std::shared_ptr<Session> session, bool
     }
 }
 
-mcp::Task<std::vector<std::vector<std::string>>> Upstream::open_others() {
-    struct Opening {
-        Opening(const boost::asio::any_io_executor& strand, std::size_t count)
-            : done(strand), fingerprints(count), pending(count) {}
-
-        boost::asio::steady_timer done;
-        std::vector<std::vector<std::string>> fingerprints;
-        std::exception_ptr failure;
-        std::size_t pending;
-    };
-    // Runs on the strand that the handlers below run on, so `pending` is read and written there only.
-    const auto strand = co_await boost::asio::this_coro::executor;
-    auto opening = std::make_shared<Opening>(strand, sessions_.size() - 1);
-    for (std::size_t i = 1; i < sessions_.size(); ++i) {
-        boost::asio::co_spawn(executor_.get(), open_session(sessions_[i], false),
-                              boost::asio::bind_executor(
-                                  strand, [opening, i](std::exception_ptr failure, Catalog catalog) {
-                                      if (failure) {
-                                          if (!opening->failure) {
-                                              opening->failure = std::move(failure);
-                                          }
-                                      } else {
-                                          opening->fingerprints[i - 1] = catalog.fingerprint();
-                                      }
-                                      if (--opening->pending == 0) {
-                                          opening->done.cancel();
-                                      }
-                                  }));
-    }
-    while (opening->pending != 0) {
-        opening->done.expires_at(std::chrono::steady_clock::time_point::max());
-        boost::system::error_code ignored;
-        co_await opening->done.async_wait(
-            boost::asio::redirect_error(boost::asio::use_awaitable, ignored));
-    }
-    if (opening->failure) {
-        std::rethrow_exception(opening->failure);
-    }
-    co_return std::move(opening->fingerprints);
-}
-
 mcp::Task<Catalog> Upstream::start() {
     Catalog first;
     try {
-        // The first session opens alone: the others reuse what it obtains, such as an OAuth token.
         first = co_await open_session(sessions_.front(), true);
-        {
-            std::scoped_lock lock(fingerprint_mutex_);
-            fingerprint_ = first.fingerprint();
-        }
-        const auto others = co_await boost::asio::co_spawn(boost::asio::make_strand(executor_.get()),
-                                                           open_others(), boost::asio::use_awaitable);
         std::scoped_lock lock(fingerprint_mutex_);
-        for (const auto& other : others) {
-            if (other != fingerprint_) {
-                throw CatalogError("upstream " + config_.id +
-                                   " listed different entries on another session");
-            }
-        }
+        fingerprint_ = first.fingerprint();
     } catch (...) {
         for (const auto& session : sessions_) {
             session->up = false;
@@ -525,6 +486,7 @@ mcp::Task<Catalog> Upstream::start() {
         update_up();
         throw;
     }
+    opened_.store(1, std::memory_order_release);
     upstream_metrics_->catalog_items = first.items();
     upstream_metrics_->catalog_excluded.fetch_add(first.excluded);
     upstream_metrics_->catalog_trimmed.fetch_add(first.trimmed);
@@ -533,27 +495,90 @@ mcp::Task<Catalog> Upstream::start() {
     co_return first;
 }
 
-std::shared_ptr<mcp::Client> Upstream::pick() {
-    const std::size_t count = sessions_.size();
+Upstream::Picked Upstream::pick() {
+    const std::size_t count = opened_.load(std::memory_order_acquire);
     const std::size_t start = next_.fetch_add(1, std::memory_order_relaxed);
+    Picked busy;
     for (std::size_t i = 0; i < count; ++i) {
         const auto& session = sessions_[(start + i) % count];
-        if (session->up.load(std::memory_order_acquire)) {
+        if (!session->up.load(std::memory_order_acquire)) {
+            continue;
+        }
+        if (session->calls.load(std::memory_order_relaxed) == 0) {
             if (auto client = session->current()) {
-                return client;
+                return {session, std::move(client)};
+            }
+        } else if (!busy.client) {
+            if (auto client = session->current()) {
+                busy = {session, std::move(client)};
             }
         }
     }
-    return nullptr;
+    // The call waits behind another one on its session.
+    if (busy.client) {
+        open_another();
+    }
+    return busy;
+}
+
+void Upstream::open_another() {
+    const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+    if (closing_ || opened_.load(std::memory_order_acquire) >= sessions_.size() ||
+        now < next_open_.load(std::memory_order_relaxed) ||
+        opening_.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    // Read again with the flag held: an opening that ended since may have opened the last one.
+    const std::size_t index = opened_.load(std::memory_order_acquire);
+    if (index >= sessions_.size()) {
+        opening_.store(false, std::memory_order_release);
+        return;
+    }
+    boost::asio::co_spawn(executor_.get(), open_more(sessions_[index]), boost::asio::detached);
+}
+
+mcp::Task<void> Upstream::open_more(std::shared_ptr<Session> session) {
+    auto self = shared_from_this();
+    bool opened = false;
+    bool changed = false;
+    try {
+        Catalog catalog = co_await open_session(session, false);
+        std::scoped_lock lock(fingerprint_mutex_);
+        changed = catalog.fingerprint() != fingerprint_;
+        opened = true;
+    } catch (const std::exception& error) {
+        if (!closing_) {
+            logger_.warn(
+                "upstream_session_open_failed",
+                {{"upstream", config_.id}, {"session", session->index}, {"error", error.what()}});
+        }
+    }
+    if (opened) {
+        open_failures_ = 0;
+        next_open_.store(0, std::memory_order_relaxed);
+        if (changed && upstream_metrics_->catalog_stale.exchange(1) == 0) {
+            logger_.warn("upstream_catalog_stale", {{"upstream", config_.id}});
+        }
+        opened_.fetch_add(1, std::memory_order_acq_rel);
+        update_up();
+    } else {
+        const auto delay = restart_backoff(open_failures_++, global_.restart_backoff_initial,
+                                           global_.restart_backoff_max, next_jitter());
+        next_open_.store((std::chrono::steady_clock::now() + delay).time_since_epoch().count(),
+                         std::memory_order_relaxed);
+    }
+    opening_.store(false, std::memory_order_release);
 }
 
 mcp::Task<nlohmann::json> Upstream::request(std::string_view method, nlohmann::json params,
                                             const mcp::RequestOptions& options) {
-    auto client = pick();
+    Picked picked = pick();
+    auto client = std::move(picked.client);
     if (!client) {
         throw mcp::McpError(mcp::constants::jsonrpc::g_CONNECTION_CLOSED,
                             "no session with the upstream is up");
     }
+    const InFlightCall in_flight(picked.session->calls);
     std::optional<nlohmann::json> request_params(std::in_place, std::move(params));
     try {
         co_return co_await client->send_request(method, std::move(request_params), options);

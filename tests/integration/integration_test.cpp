@@ -153,58 +153,149 @@ TEST(CatalogCaps, OverCapUpstreamFailsReadiness) {
     }
 }
 
-TEST(UpstreamStart, SessionsOpenAtOnceAndMustListTheSameEntries) {
-    {
-        // The first session opens alone. Each server/discover of the other seven waits until all
-        // seven have sent theirs, which sessions opened one after another never do.
-        struct Meeting {
-            std::mutex mutex;
-            std::condition_variable arrived;
-            std::size_t seen = 0;
-            std::size_t waiting = 0;
-            std::size_t most = 0;
-        };
-        auto meeting = std::make_shared<Meeting>();
-        ScriptedUpstream upstream(
-            [meeting](const nlohmann::json& message) -> std::optional<ScriptedReply> {
-                if (message.value("method", "") == "server/discover") {
-                    std::unique_lock lock(meeting->mutex);
-                    if (++meeting->seen > 1) {
-                        meeting->most = std::max(meeting->most, ++meeting->waiting);
-                        meeting->arrived.notify_all();
-                        meeting->arrived.wait_for(lock, std::chrono::seconds(5),
-                                                  [&] { return meeting->waiting >= 7; });
-                    }
-                }
-                return std::nullopt;
-            });
-        GatewayRunner runner(test_config({{"s", http_upstream(upstream.url(), "modern")}}));
+namespace {
+
+/// Holds the tools/call requests of a ScriptedUpstream until it opens.
+struct CallGate {
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool open = true;
+
+    void set(bool value) {
         {
-            std::scoped_lock lock(meeting->mutex);
-            EXPECT_EQ(meeting->seen, 8U);
-            EXPECT_EQ(meeting->most, 7U);
+            std::scoped_lock lock(mutex);
+            open = value;
         }
-        EXPECT_EQ(upstream.requests("tools/list"), 8U) << "each session read the catalog";
+        changed.notify_all();
     }
-    {
-        // One of the eight lists answers with other entries: the start is refused, and the next
-        // one, where all agree, succeeds.
-        auto lists = std::make_shared<std::atomic<int>>(0);
-        ScriptedUpstream upstream([lists](
-                                      const nlohmann::json& message) -> std::optional<ScriptedReply> {
-            if (message.value("method", "") == "tools/list" && ++*lists == 3) {
-                const nlohmann::json other = {{"name", "other"}, {"inputSchema", {{"type", "object"}}}};
-                return ScriptedUpstream::result(message, {{"tools", nlohmann::json::array({other})}});
+
+    std::optional<ScriptedReply> answer(const nlohmann::json& message) {
+        std::unique_lock lock(mutex);
+        changed.wait_for(lock, std::chrono::seconds(30), [&] { return open; });
+        return ScriptedUpstream::result(
+            message, {{"content", nlohmann::json::array({{{"type", "text"}, {"text", "done"}}})}});
+    }
+};
+
+/// Calls s__echo through the gateway at @p url on threads of their own, one client each.
+class HeldCalls {
+   public:
+    explicit HeldCalls(std::string url) : url_(std::move(url)) {}
+    HeldCalls(const HeldCalls&) = delete;
+    HeldCalls& operator=(const HeldCalls&) = delete;
+    ~HeldCalls() { join(); }
+
+    void start() {
+        threads_.emplace_back([this] {
+            auto client = connect_client(url_, true);
+            const auto outcome = call_tool(*client, "s__echo");
+            if (!outcome.threw && !outcome.is_error && outcome.text == "done") {
+                succeeded_.fetch_add(1);
             }
-            return std::nullopt;
         });
-        GatewayRunner runner(test_config({{"s", http_upstream(upstream.url(), "modern")}}), false);
-        EXPECT_TRUE(GatewayRunner::wait_for([&] { return runner.gateway().ready(); }));
-        EXPECT_TRUE(runner.logged("listed different entries on another session"));
-        EXPECT_GE(upstream.requests("tools/list"), 16U);
-        auto client = connect_client(runner.url(), true);
-        EXPECT_EQ(all_tool_names(*client), std::vector<std::string>{"s__echo"});
     }
+
+    void join() {
+        for (auto& thread : threads_) {
+            if (thread.joinable()) {
+                thread.join();
+            }
+        }
+    }
+
+    [[nodiscard]] std::size_t started() const { return threads_.size(); }
+    [[nodiscard]] std::size_t succeeded() const { return succeeded_.load(); }
+
+   private:
+    std::string url_;
+    std::vector<std::thread> threads_;
+    std::atomic<std::size_t> succeeded_{0};
+};
+
+}  // namespace
+
+TEST(UpstreamSessions, OpenWhenEveryOpenOneHasACallInFlight) {
+    auto gate = std::make_shared<CallGate>();
+    ScriptedUpstream upstream([gate](const nlohmann::json& message) -> std::optional<ScriptedReply> {
+        if (message.value("method", "") == "tools/call") {
+            return gate->answer(message);
+        }
+        return std::nullopt;
+    });
+    GatewayRunner runner(test_config({{"s", http_upstream(upstream.url(), "modern")}}));
+    EXPECT_EQ(upstream.requests("server/discover"), 1U) << "one session opens at start";
+    EXPECT_EQ(upstream.requests("tools/list"), 1U);
+
+    // Calls one after another never find their session busy.
+    auto client = connect_client(runner.url(), true);
+    for (int i = 0; i < 5; ++i) {
+        EXPECT_EQ(call_tool(*client, "s__echo").text, "done");
+    }
+    EXPECT_EQ(upstream.requests("server/discover"), 1U);
+
+    // Calls held by the server keep sessions busy, so each next call opens another, up to the 8 of
+    // clients_per_upstream, and each new session reads the catalog first.
+    gate->set(false);
+    HeldCalls held(runner.url());
+    const auto settle = [&] {
+        EXPECT_TRUE(GatewayRunner::wait_for(
+            [&] { return upstream.requests("tools/call") == 5 + held.started(); }));
+        EXPECT_TRUE(GatewayRunner::wait_for(
+            [&] { return upstream.requests("tools/list") == upstream.requests("server/discover"); }));
+    };
+    while (upstream.requests("server/discover") < 8 && held.started() < 40) {
+        held.start();
+        settle();
+    }
+    EXPECT_EQ(upstream.requests("server/discover"), 8U);
+    for (int i = 0; i < 6; ++i) {
+        held.start();
+        settle();
+    }
+    EXPECT_EQ(upstream.requests("server/discover"), 8U) << "no more than clients_per_upstream";
+    EXPECT_EQ(upstream.requests("tools/list"), 8U);
+    EXPECT_EQ(metric_value(metrics_text(runner), "junction_catalog_stale{upstream=\"s\"}"), 0.0);
+
+    gate->set(true);
+    held.join();
+    EXPECT_EQ(held.succeeded(), held.started());
+}
+
+TEST(UpstreamSessions, ASessionListingOtherEntriesMarksTheCatalogStale) {
+    auto gate = std::make_shared<CallGate>();
+    auto lists = std::make_shared<std::atomic<int>>(0);
+    ScriptedUpstream upstream([gate,
+                               lists](const nlohmann::json& message) -> std::optional<ScriptedReply> {
+        const std::string method = message.value("method", "");
+        if (method == "tools/call") {
+            return gate->answer(message);
+        }
+        if (method == "tools/list" && ++*lists == 2) {
+            const nlohmann::json echo = {{"name", "echo"}, {"inputSchema", {{"type", "object"}}}};
+            const nlohmann::json other = {{"name", "other"}, {"inputSchema", {{"type", "object"}}}};
+            return ScriptedUpstream::result(message, {{"tools", nlohmann::json::array({echo, other})}});
+        }
+        return std::nullopt;
+    });
+    upstream.set_tools(
+        nlohmann::json::array({{{"name", "echo"}, {"inputSchema", {{"type", "object"}}}}}));
+    GatewayRunner runner(test_config({{"s", http_upstream(upstream.url(), "modern")}}));
+    gate->set(false);
+    HeldCalls held(runner.url());
+    held.start();
+    EXPECT_TRUE(GatewayRunner::wait_for([&] { return upstream.requests("tools/call") == 1; }));
+    held.start();
+    EXPECT_TRUE(GatewayRunner::wait_for([&] {
+        return metric_value(metrics_text(runner), "junction_catalog_stale{upstream=\"s\"}") == 1.0;
+    }));
+    EXPECT_TRUE(runner.logged("upstream_catalog_stale"));
+    EXPECT_TRUE(runner.gateway().ready());
+
+    gate->set(true);
+    held.join();
+    EXPECT_EQ(held.succeeded(), 2U);
+    auto client = connect_client(runner.url(), true);
+    EXPECT_EQ(call_tool(*client, "s__echo").text, "done") << "calls go on";
 }
 
 TEST(MirroredArguments, CallsAfterStartAndAfterRestart) {
@@ -230,11 +321,11 @@ TEST(MirroredArguments, CallsAfterStartAndAfterRestart) {
     EXPECT_EQ(modern.state().annotated.load(), 200U) << "each call ran exactly once";
     EXPECT_EQ(modern.header_mismatch_rejections(), 0U);
 
-    // Every session of the legacy upstream exists and carries calls.
+    // Calls of the legacy upstream that do not overlap keep to the session it opened at start.
     for (int i = 0; i < 20; ++i) {
         ASSERT_FALSE(call_tool(*client, "old__echo", {{"text", "x"}}).is_error);
     }
-    EXPECT_EQ(legacy.session_count(), 8U);
+    EXPECT_EQ(legacy.session_count(), 1U);
     EXPECT_EQ(legacy.state().echoes.load(), 20U);
 
     // After the launched server restarts, its calls go on.

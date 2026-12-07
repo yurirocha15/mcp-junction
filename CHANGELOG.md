@@ -11,6 +11,10 @@ All notable changes to this project are documented in this file. The format foll
 - The Helm chart serves HTTPS from the pod, with a certificate from a Secret or from cert-manager, and routes clients through a Gateway API HTTPRoute.
 - The gateway serves a renewed `listen.tls` certificate without a restart: it reads the files again on SIGHUP and once they change.
 
+### Changed
+
+- Sessions with an HTTP server open as its calls overlap, up to `clients_per_upstream`, so a server whose calls do not overlap holds one session instead of eight.
+
 ## [0.1.0] - 2026-12-05
 
 ### Added

@@ -112,7 +112,7 @@ Durations are in milliseconds.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `clients_per_upstream` | `8` | Sessions with each HTTP server, 1 to 16. At start the first one opens, then the others at once. Calls take the sessions in turn, and each session keeps open between calls as many connections as its share of the server's in-flight limit. A session handles the answers to its calls one at a time, so with fewer sessions calls under load wait longer on one another. |
+| `clients_per_upstream` | `8` | The most sessions with each HTTP server, 1 to 16. The first opens at start, and another once a call finds every open one with a call in flight. Calls go to an open session without one, taking them in turn, and each session keeps open between calls as many connections as its share of the server's in-flight limit. A session handles the answers to its calls one at a time, so with fewer sessions calls under load wait longer on one another. |
 | `max_inflight_calls` | `100` | Calls the gateway forwards at once, over all servers. |
 | `max_inflight_per_upstream` | `64` | Calls forwarded to one server at once. A server's effective value is at most `max_inflight_calls`. |
 | `max_result_bytes` | `4194304` (4 MiB) | The largest result a server may send. A server message may hold 64 KiB more for its envelope. |
@@ -151,7 +151,7 @@ it, and the server gets the URI its own template expands to. An entry has either
 | `url` | | The server's Streamable HTTP endpoint, an `http://` or `https://` URL. |
 | `protocol` | `"auto"` | `"modern"` speaks revision 2026-07-28 only, `"legacy"` the earlier revisions only, and `"auto"` asks the server and uses what it offers. |
 | `required` | `true` | The gateway does not start serving until a required server has listed its catalog. A server that is not required gets one attempt at start; if that fails, its tools are absent until the gateway restarts. |
-| `clients` | `1` launched, `clients_per_upstream` HTTP | Sessions with this server, 1 to 16. A launched server gets one process per session, so more than one splits its state. |
+| `clients` | `1` launched, `clients_per_upstream` HTTP | The most sessions with this server, 1 to 16, which open as calls need them. A launched server gets one process per session, so more than one splits its state. |
 | `max_inflight` | the lower of the two global limits | Calls forwarded to this server at once. |
 
 Only for a launched server:
