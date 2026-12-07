@@ -12,13 +12,15 @@ same launched servers, with little memory and CPU time for each request. In
 [the benchmark](#performance), where each gateway gets the same CPUs and memory in front of the
 same servers, mcp-junction:
 
-- used the least memory of the gateways under load, in every workload, though each idle session
-  it holds takes more memory than in agentgateway;
+- used the least memory of the gateways under load in every workload but one, catalog listings
+  over sessions of revision 2025-11-25, where docker/mcp-gateway used slightly less, and held
+  each idle session in less memory than either of them;
 - listed a catalog gathered from many servers several times as often as agentgateway and
-  docker/mcp-gateway, for a fraction of their CPU time per listing;
-- served tool calls with short results about as fast as agentgateway and calls with larger
-  results more slowly, both several times as fast as docker/mcp-gateway;
-- added about as much latency to a call as agentgateway at a fixed rate, and less than
+  docker/mcp-gateway, for a fraction of their CPU time per listing: it answers from the catalog
+  it gathered at start, where agentgateway asks every server again for each listing;
+- served at least as many tool calls a second as agentgateway in every workload, clearly more
+  over revision 2026-07-28, and several times as many as docker/mcp-gateway;
+- added about as much latency to a call as agentgateway at a fixed rate, or less, and less than
   docker/mcp-gateway;
 - started no processes for new clients, since it launches each server once for all of them,
   where agentgateway launches the servers again for each session.
@@ -89,9 +91,9 @@ arrives:
 
 | Cell | Operations/s | CPU ms per operation | Memory p95 MiB | Latency p50 / p99 ms | Upstream connections per 1,000 operations |
 |---|---:|---:|---:|---:|---:|
-| junction | 2,976 | 0.672 | 35.5 | 15.61 / 17.32 | 0.7 |
-| agentgateway | 782 | 2.557 | 171.2 | 64.30 / 115.40 | 4.1 |
-| docker-mcp-gateway | 985 | 1.943 | 38.5 | 42.66 / 161.81 | 0.1 |
+| junction | 3,195 | 0.625 | 41.2 | 14.55 / 15.95 | 0.7 |
+| agentgateway | 790 | 2.532 | 174.6 | 63.80 / 114.08 | 4.1 |
+| docker-mcp-gateway | 990 | 1.939 | 39.4 | 42.20 / 163.27 | 0.1 |
 
 ### tools/call, small result, protocol revision 2025-11-25
 
@@ -100,9 +102,9 @@ arrives:
 
 | Cell | Operations/s | CPU ms per operation | Memory p95 MiB | Latency p50 / p99 ms | Upstream connections per 1,000 operations |
 |---|---:|---:|---:|---:|---:|
-| junction | 45,838 | 0.044 | 9.6 | 1.03 / 1.76 | 0.0 |
-| agentgateway | 47,937 | 0.042 | 23.7 | 1.00 / 1.46 | 0.0 |
-| docker-mcp-gateway | 12,648 | 0.153 | 37.2 | 3.57 / 9.67 | 0.1 |
+| junction | 49,454 | 0.040 | 9.6 | 0.94 / 1.33 | 0.0 |
+| agentgateway | 48,713 | 0.041 | 23.6 | 0.98 / 1.43 | 0.0 |
+| docker-mcp-gateway | 12,780 | 0.152 | 36.8 | 3.53 / 9.53 | 0.1 |
 
 ### tools/call, 4 KiB result, protocol revision 2025-11-25
 
@@ -111,32 +113,32 @@ arrives:
 
 | Cell | Operations/s | CPU ms per operation | Memory p95 MiB | Latency p50 / p99 ms | Upstream connections per 1,000 operations |
 |---|---:|---:|---:|---:|---:|
-| junction | 34,654 | 0.058 | 17.7 | 1.37 / 1.89 | 0.0 |
-| agentgateway | 43,761 | 0.046 | 26.2 | 1.08 / 1.61 | 0.0 |
-| docker-mcp-gateway | 5,204 | 0.374 | 37.8 | 8.92 / 23.40 | 0.2 |
+| junction | 45,484 | 0.044 | 16.0 | 1.01 / 1.50 | 0.0 |
+| agentgateway | 44,113 | 0.045 | 26.1 | 1.07 / 1.57 | 0.0 |
+| docker-mcp-gateway | 5,203 | 0.374 | 37.6 | 8.93 / 23.27 | 0.2 |
 
-### tools/call, small result, protocol revision 2025-11-25, 6,324 operations/s
+### tools/call, small result, protocol revision 2025-11-25, 6,390 operations/s
 
 Latency at a fixed rate that every gateway sustains, next to direct access to the upstream
 server:
 
 | Cell | Latency p50 / p95 / p99 ms | Added p50 / p99 ms | CPU ms per operation | Memory p95 MiB | Not started on time |
 |---|---:|---:|---:|---:|---:|
-| direct | 0.07 / 0.11 / 0.13 | - | 0.031 | 5.1 | 0 |
-| junction | 0.16 / 0.23 / 0.27 | 0.09 / 0.14 | 0.067 | 7.7 | 0 |
-| agentgateway | 0.15 / 0.23 / 0.26 | 0.08 / 0.13 | 0.063 | 18.6 | 0 |
-| docker-mcp-gateway | 0.27 / 1.43 / 2.34 | 0.20 / 2.21 | 0.163 | 34.4 | 158 |
+| direct | 0.07 / 0.10 / 0.13 | - | 0.030 | 4.6 | 0 |
+| junction | 0.16 / 0.22 / 0.25 | 0.10 / 0.12 | 0.061 | 7.8 | 0 |
+| agentgateway | 0.15 / 0.24 / 0.26 | 0.08 / 0.14 | 0.063 | 19.1 | 0 |
+| docker-mcp-gateway | 0.27 / 1.42 / 2.25 | 0.21 / 2.12 | 0.161 | 34.7 | 188 |
 
 ### 5,000 idle sessions of protocol revision 2025-11-25
 
-Memory before and while holding idle sessions; each one takes more in mcp-junction than in
-agentgateway:
+Memory before and while holding idle sessions; each one takes less in mcp-junction than in the
+other gateways:
 
 | Cell | Sessions held | Memory idle MiB | Memory held p95 MiB | Bytes per session |
 |---|---:|---:|---:|---:|
-| junction | 5,000 | 3.0 | 52.8 | 10,459 |
-| agentgateway | 5,000 | 11.1 | 37.3 | 5,495 |
-| docker-mcp-gateway | 5,000 | 9.1 | 110.6 | 21,295 |
+| junction | 5,000 | 5.5 | 23.1 | 3,687 |
+| agentgateway | 5,000 | 11.1 | 38.6 | 5,706 |
+| docker-mcp-gateway | 5,000 | 9.3 | 112.7 | 21,588 |
 
 ### Start with 8 launched servers
 
@@ -146,8 +148,8 @@ arrive:
 
 | Cell | Ready median / max s | Memory after 1 / 5 sessions MiB | Processes after 1 / 5 sessions |
 |---|---:|---:|---:|
-| junction | 0.11 / 0.12 | 11.5 / 10.4 | 9 / 9 |
-| agentgateway | 0.14 / 0.15 | 18.2 / 37.7 | 9 / 41 |
+| junction | 0.11 / 0.12 | 12.7 / 10.8 | 10 / 10 |
+| agentgateway | 0.14 / 0.15 | 18.0 / 37.5 | 9 / 41 |
 | docker-mcp-gateway | not supported: runs local servers as containers through the Docker daemon | | |
 
 <!-- benchmark: end -->

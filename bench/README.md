@@ -45,6 +45,9 @@ Each runs in both protocol eras: revision 2026-07-28, where every request stands
 revision 2025-11-25, where each client initializes a session first. An operation counts only when
 its answer is checked: the right text, or the whole listing. Any failed check ends the run.
 
+In `catalog`, mcp-junction answers from the catalog it gathered at start, where agentgateway asks
+every server again for each listing.
+
 Before a cell is timed, [`verify_gateway.py`](verify_gateway.py) lists its tools, checks that every
 upstream tool is there under the cell's name for it, and calls a tool. A cell that fails is
 reported with the reason instead of numbers. Cells that cannot run a workload are listed in
